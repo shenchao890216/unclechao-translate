@@ -1,4 +1,4 @@
-import { normalizeBaseUrl } from './settings';
+import { normalizeBaseUrl, parseModelUrl, requiresApiKey } from './settings';
 import type { LlmSettings, TranslateErrorCode, TranslateError } from './types';
 
 export interface ChatMessage {
@@ -37,34 +37,51 @@ export function isRetryable(err: unknown): boolean {
 export async function chatCompletion(
   llm: LlmSettings,
   messages: ChatMessage[],
-  signal?: AbortSignal,
+  signal: AbortSignal,
+  checkAccess: () => Promise<void>,
 ): Promise<string> {
-  const url = `${normalizeBaseUrl(llm.baseUrl)}/chat/completions`;
+  const url = modelRequestUrl(llm.baseUrl, 'chat/completions');
+  const apiKey = requiresApiKey(llm.baseUrl) ? llm.apiKey : '';
   let response: Response;
-  try {
-    response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${llm.apiKey}`,
-      },
-      body: JSON.stringify({
-        model: llm.model,
-        temperature: 0.2,
-        stream: false,
-        max_tokens: 4096,
-        messages,
-        // 部分模型默认会思考，翻译只要译文，思考 token 还按输出计费
-        ...thinkingOffBody(llm),
-      }),
-      signal,
-    });
-  } catch (err) {
-    if (signal?.aborted) {
-      throw new LlmRequestError('TIMEOUT', '请求超时');
+  let params: Record<string, number> = { temperature: 0.2, max_tokens: 4096 };
+  for (let attempt = 0; ; attempt++) {
+    // 在发出请求前重新确认授权，包括服务参数兼容性重试。
+    await checkAccess();
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        redirect: 'error',
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+        },
+        body: JSON.stringify({
+          model: llm.model,
+          ...params,
+          stream: false,
+          messages,
+          ...thinkingOffBody(llm),
+        }),
+        signal,
+      });
+    } catch {
+      if (signal.aborted) throw new LlmRequestError('TIMEOUT', '请求超时');
+      throw new LlmRequestError('NETWORK', '连接模型服务失败。');
     }
-    const reason = err instanceof Error ? err.message : String(err);
-    throw new LlmRequestError('NETWORK', `网络请求失败：${reason}`);
+    // 部分模型改用 max_completion_tokens，或不接受自定义 temperature。
+    const rejected = response.status === 400 ? await response.clone().text() : '';
+    if (attempt < 2 && rejected.includes('max_completion_tokens') && 'max_tokens' in params) {
+      const { max_tokens, ...rest } = params;
+      params = { ...rest, max_completion_tokens: max_tokens as number };
+    } else if (attempt < 2 && rejected.includes('temperature') && 'temperature' in params) {
+      const rest = { ...params };
+      delete rest.temperature;
+      params = rest;
+    } else {
+      break;
+    }
   }
 
   if (!response.ok) {
@@ -78,13 +95,7 @@ export async function chatCompletion(
         retryAfterMs(response.headers.get('Retry-After')),
       );
     }
-    let detail = '';
-    try {
-      detail = (await response.text()).slice(0, 200);
-    } catch {
-      // 忽略错误体读取失败
-    }
-    throw new LlmRequestError('UNKNOWN', `服务返回 ${response.status}${detail ? `：${detail}` : ''}`);
+    throw new LlmRequestError('UNKNOWN', `模型服务返回 HTTP ${response.status}。`);
   }
 
   let data: unknown;
@@ -99,6 +110,49 @@ export async function chatCompletion(
     throw new LlmRequestError('PARSE', '响应缺少 choices[0].message.content');
   }
   return content;
+}
+
+/** 调用 OpenAI 兼容 /models，返回去重排序后的模型 ID。代理节点偶尔会挂住，故超时后重试 */
+export async function listModels(
+  baseUrl: string,
+  apiKey?: string,
+): Promise<string[]> {
+  const url = modelRequestUrl(baseUrl, 'models');
+  const key = requiresApiKey(baseUrl) ? apiKey : undefined;
+  let response: Response | undefined;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      response = await fetch(url, {
+        headers: key ? { Authorization: `Bearer ${key}` } : {},
+        redirect: 'error',
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
+        signal: AbortSignal.timeout(10_000),
+      });
+      break;
+    } catch {
+      // 暂时不可达时重试。
+    }
+  }
+  if (!response) throw new LlmRequestError('NETWORK', '连接模型服务失败。');
+
+  if (!response.ok) {
+    if (response.status === 401 || response.status === 403) {
+      throw new LlmRequestError('AUTH', 'API Key 无效或无权限');
+    }
+    throw new LlmRequestError('UNKNOWN', `服务返回 ${response.status}`);
+  }
+
+  const data = (await response.json()) as { data?: { id?: unknown }[] };
+  if (!Array.isArray(data.data)) {
+    throw new LlmRequestError('PARSE', '响应缺少 data 列表');
+  }
+  return [...new Set(data.data.map((item) => item.id).filter((id): id is string => typeof id === 'string'))].sort();
+}
+
+function modelRequestUrl(baseUrl: string, path: string): string {
+  if (!parseModelUrl(baseUrl)) throw new LlmRequestError('AUTH', '云端模型服务必须使用 HTTPS。');
+  return `${normalizeBaseUrl(baseUrl)}/${path}`;
 }
 
 /** Retry-After 可能是秒数或 HTTP 日期，上限 60 秒 */

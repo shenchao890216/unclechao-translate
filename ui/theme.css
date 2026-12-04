@@ -1,0 +1,47 @@
+:root {
+  color-scheme: light;
+  --uct-ink: #1f2937;
+  --uct-muted: #526075;
+  --uct-bg: #f5f7fc;
+  --uct-surface: #fff;
+  --uct-line: #dce4f2;
+  --uct-brand: #4f7cff;
+  --uct-accent: #315fd7;
+  --uct-accent-hover: #254fbe;
+  --uct-accent-soft: #eaf0ff;
+  --uct-error: #a12f35;
+  --uct-font: system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  --uct-mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  font-family: var(--uct-font);
+  font-size: 14px;
+  color: var(--uct-ink);
+  background: var(--uct-bg);
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+}
+
+button, input, select {
+  font: inherit;
+}
+
+button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible {
+  outline: 2px solid var(--uct-brand);
+  outline-offset: 3px;
+}
+
+button:disabled {
+  cursor: default;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

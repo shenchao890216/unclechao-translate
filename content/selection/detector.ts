@@ -7,7 +7,6 @@ import {
 } from '@/utils/constants';
 
 export interface SelectionTarget {
-  text: string;
   rect: DOMRect;
   /** 松开鼠标时的视口坐标，翻译按钮贴在这里 */
   point: { x: number; y: number };
@@ -44,7 +43,7 @@ export function initSelectionDetector(ctx: ContentScriptContext, hooks: Selectio
     const range = selection.getRangeAt(0).cloneRange();
     const rect = range.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0) return null;
-    return { text, rect, range, point };
+    return { rect, range, point };
   };
 
   // 触发路径

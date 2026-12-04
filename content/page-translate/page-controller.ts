@@ -7,7 +7,9 @@ import {
   hasRenderedTranslation,
   hidePageNotice,
   injectPageStyles,
+  injectFailurePlaceholder,
   injectTranslation,
+  removeFailedPageSlot,
   removePageSlot,
   removePendingPageSlot,
   showPageNotice,
@@ -25,6 +27,7 @@ export class PageTranslationController {
   private nextId = 1;
   private session = 0;
   private active = false;
+  private consentId = '';
   private viewMode: ViewMode = 'dual';
   /** 本轮会话已译过的原文。滚动把同一段 DOM 拆掉重建时直接复用，不再请求模型 */
   private cache = new Map<string, string>();
@@ -32,7 +35,7 @@ export class PageTranslationController {
   /** 同一句已经在请求中时，后出现的宿主等结果回来再注入 */
   private waiters = new Map<string, TextBlock[]>();
   /** 划词正在译或已经译过的原文。整页翻译碰到就让开 */
-  private selectionTexts = new Set<string>();
+  private selectionTexts = new Map<string, { pending: number; translated: boolean }>();
   /** 当前还有几批视口翻译在请求，用于开关「正在翻译…」 */
   private noticeDepth = 0;
   private scrollTimer: number | undefined;
@@ -53,14 +56,6 @@ export class PageTranslationController {
     if (this.active) applyViewMode(mode);
   }
 
-  toggle(): void {
-    if (this.active) {
-      this.stop();
-    } else {
-      void this.start();
-    }
-  }
-
   /**
    * 划词开始翻译这段。先撤掉整页的「翻译中…」，
    * 避免同一段原文再挂一份整页译文。
@@ -68,22 +63,29 @@ export class PageTranslationController {
   holdSelection(text: string): void {
     const needle = compactText(text);
     if (!needle) return;
-    this.selectionTexts.add(needle);
+    const selection = this.selectionTexts.get(needle) ?? { pending: 0, translated: false };
+    selection.pending++;
+    this.selectionTexts.set(needle, selection);
     this.holdCovered(needle, false);
   }
 
   /** 划词成功：这段不再进入整页翻译，已注入的整页译文也撤掉 */
   finishSelection(text: string): void {
     const needle = compactText(text);
-    if (!needle) return;
-    this.selectionTexts.add(needle);
+    const selection = this.selectionTexts.get(needle);
+    if (!selection) return;
+    selection.pending--;
+    selection.translated = true;
     this.holdCovered(needle, true);
   }
 
   /** 划词失败：把让出去的整页块还回来 */
   releaseSelection(text: string): void {
     const needle = compactText(text);
-    if (!needle) return;
+    const selection = this.selectionTexts.get(needle);
+    if (!selection) return;
+    selection.pending--;
+    if (selection.pending > 0 || selection.translated) return;
     this.selectionTexts.delete(needle);
     for (const block of this.blocks) {
       if (!selectionCoversBlock(needle, block.sourceText)) continue;
@@ -107,7 +109,7 @@ export class PageTranslationController {
   /** 路径变化：清理后全量重提取。滚动和 hash 定位不会走到这里 */
   handleRouteSwitch(): void {
     if (!this.active) return;
-    void this.start();
+    this.start(this.consentId);
   }
 
   stop(): void {
@@ -128,9 +130,10 @@ export class PageTranslationController {
     clearTranslations();
   }
 
-  private async start(): Promise<void> {
+  start(consentId: string): void {
     this.invalidate(); // 清掉页面上的旧译文，但保留 cache，避免同一句再次请求
     this.active = true;
+    this.consentId = consentId;
 
     injectPageStyles();
     applyViewMode(this.viewMode);
@@ -162,8 +165,12 @@ export class PageTranslationController {
   }
 
   private async runTranslation(blocks: TextBlock[], session: number): Promise<void> {
+    if (session !== this.session) return;
     const fresh = this.restoreCached(blocks);
-    if (fresh.length === 0 || session !== this.session) return;
+    if (fresh.length === 0) {
+      if (this.noticeDepth === 0) this.showFailedNotice();
+      return;
+    }
 
     this.noticeDepth++;
     if (this.noticeDepth === 1) showPageNotice('正在翻译…', true);
@@ -172,8 +179,35 @@ export class PageTranslationController {
     } finally {
       if (session !== this.session) return;
       this.noticeDepth = Math.max(0, this.noticeDepth - 1);
-      if (this.noticeDepth === 0) hidePageNotice();
+      if (this.noticeDepth === 0) this.showFailedNotice();
     }
+  }
+
+  private failedBlocks(): TextBlock[] {
+    return this.blocks.filter((block) => block.state === 'failed' && block.host.isConnected && !block.hold);
+  }
+
+  private showFailedNotice(): void {
+    const count = this.failedBlocks().length;
+    if (count === 0) {
+      hidePageNotice();
+      return;
+    }
+    showPageNotice(`有 ${count} 段未译。若提示权限或 API Key 问题，请先在设置中检查。`, false, () => this.retryFailed());
+  }
+
+  private retryFailed(): void {
+    if (!this.active || this.noticeDepth !== 0) return;
+    const blocks = this.failedBlocks();
+    if (blocks.length === 0) {
+      hidePageNotice();
+      return;
+    }
+    for (const block of blocks) {
+      removeFailedPageSlot(block);
+      block.state = 'translating';
+    }
+    void this.runTranslation(blocks, this.session);
   }
 
   private bindScroll(): void {
@@ -238,18 +272,26 @@ export class PageTranslationController {
     const currentSession = this.session;
     return scheduleTranslation(
       blocks,
+      this.consentId,
       () => currentSession !== this.session,
       (source, translated) => {
         if (currentSession !== this.session) return;
         this.remember(source, translated);
       },
-      (source) => {
+      (source, reason) => {
         if (currentSession !== this.session) return;
         this.inflight.delete(source);
         const waiting = this.waiters.get(source) ?? [];
         this.waiters.delete(source);
         for (const block of waiting) {
-          if (block.state === 'translating') block.state = 'pending';
+          if (block.state !== 'translating') continue;
+          if (reason && !block.hold && block.host.isConnected && !hasRenderedTranslation(block.host)) {
+            block.state = 'failed';
+            injectFailurePlaceholder(block, reason);
+          } else {
+            block.state = 'pending';
+            removePendingPageSlot(block.host);
+          }
         }
       },
     );
@@ -276,7 +318,7 @@ export class PageTranslationController {
   }
 
   private coveredBySelection(sourceText: string): boolean {
-    for (const needle of this.selectionTexts) {
+    for (const needle of this.selectionTexts.keys()) {
       if (selectionCoversBlock(needle, sourceText)) return true;
     }
     return false;

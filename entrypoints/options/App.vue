@@ -1,503 +1,1012 @@
 <script lang="ts" setup>
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import ToggleSwitch from '@/components/ToggleSwitch.vue';
-import { loadSettings, normalizeBaseUrl, saveSettings } from '@/utils/settings';
-import type { Settings } from '@/utils/types';
+import { refreshContentSettings, requestListModels } from '@/utils/messaging';
+import { hasModelConsent, loadSettings, normalizeBaseUrl, parseModelUrl, requiresApiKey, saveSettings } from '@/utils/settings';
+import { TEST_TRANSLATION_TEXT, type Settings, type TranslateBatchResponse } from '@/utils/types';
+import { hostPermission, isAllSelectionEnabled, setAllSelectionEnabled } from '@/utils/sites';
 
-const form = reactive({
-  baseUrl: '',
-  apiKey: '',
-  model: '',
-  targetLang: '',
-  selectionEnabled: true,
-  pageEnabled: true,
-});
-
-const saving = ref(false);
-const tip = ref('');
-const saveError = ref('');
-
-interface ModelChoice {
-  id: string;
-  note?: string;
-}
-
-interface ProviderChoice {
+interface Provider {
   id: string;
   name: string;
   baseUrl: string;
-  needsKey: boolean;
-  models: ModelChoice[];
+  models: { id: string; note?: string }[];
 }
 
-const providers: ProviderChoice[] = [
+const providers: Provider[] = [
   {
     id: 'mimo',
     name: '小米 MiMo',
     baseUrl: 'https://api.xiaomimimo.com/v1',
-    needsKey: true,
-    models: [
-      { id: 'mimo-v2.6-flash', note: '推荐' },
-      { id: 'mimo-v2.6-pro' },
-    ],
+    models: [{ id: 'mimo-v2.6-flash', note: '推荐' }, { id: 'mimo-v2.6-pro' }],
   },
   {
     id: 'zhipu',
     name: '智谱',
     baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
-    needsKey: true,
-    models: [
-      { id: 'glm-4.7-flash', note: '免费' },
-      { id: 'glm-4-flash' },
-    ],
+    models: [{ id: 'glm-4.7-flash', note: '免费' }, { id: 'glm-4-flash' }],
   },
   {
     id: 'deepseek',
     name: 'DeepSeek',
     baseUrl: 'https://api.deepseek.com',
-    needsKey: true,
-    models: [
-      { id: 'deepseek-flash' },
-      { id: 'deepseek-v4-pro' },
-    ],
+    models: [{ id: 'deepseek-flash' }, { id: 'deepseek-v4-pro' }],
   },
   {
     id: 'openai',
     name: 'OpenAI',
     baseUrl: 'https://api.openai.com',
-    needsKey: true,
-    models: [
-      { id: 'gpt-4o-mini' },
-      { id: 'gpt-4o' },
-    ],
+    models: [{ id: 'gpt-4o-mini' }, { id: 'gpt-4o' }],
   },
   {
     id: 'kimi',
     name: 'Kimi',
     baseUrl: 'https://api.moonshot.cn/v1',
-    needsKey: true,
-    models: [
-      { id: 'kimi-k2.6' },
-      { id: 'moonshot-v1-8k' },
-      { id: 'moonshot-v1-32k' },
-    ],
+    models: [{ id: 'kimi-k2.6' }, { id: 'moonshot-v1-8k' }, { id: 'moonshot-v1-32k' }],
   },
   {
     id: 'ollama',
     name: 'Ollama 本地',
     baseUrl: 'http://localhost:11434',
-    needsKey: false,
     models: [],
   },
+  { id: 'custom', name: '自定义服务', baseUrl: '', models: [] },
 ];
 
-const providerId = ref(providers[0].id);
-const customModel = ref(false);
-const keyring: Record<string, string> = {};
-const modelByProvider: Record<string, string> = {};
+interface Credentials {
+  apiKey: string;
+  model: string;
+}
 
-const activeProvider = computed(() => providers.find((item) => item.id === providerId.value));
-const showModelInput = computed(
-  () => providerId.value === 'custom' || customModel.value || (activeProvider.value?.models.length ?? 0) === 0,
-);
+interface ProviderDraft extends Credentials {
+  baseUrl: string;
+  customModel: boolean;
+}
 
-onMounted(async () => {
-  const settings: Settings = await loadSettings();
-  form.baseUrl = settings.llm.baseUrl;
-  form.apiKey = settings.llm.apiKey;
-  form.model = settings.llm.model;
-  form.targetLang = settings.targetLang;
-  form.selectionEnabled = settings.selection.enabled;
-  form.pageEnabled = settings.page.enabled;
-  Object.assign(keyring, settings.llm.keys ?? {});
-  Object.assign(modelByProvider, settings.llm.modelByProvider ?? {});
-  syncProviderFromUrl();
-  rememberCurrentKey();
-  rememberModel();
+interface Snapshot {
+  providerId: string;
+  baseUrl: string;
+  customBaseUrl: string;
+  consentEndpoint: string;
+  credentials: Record<string, Credentials>;
+  targetLang: string;
+  selectionEnabled: boolean;
+  pageEnabled: boolean;
+}
+
+const OTHER_MODEL = '__custom_model__';
+const providerId = ref('mimo');
+const drafts = reactive<Record<string, ProviderDraft>>({});
+const form = reactive({ targetLang: '', selectionEnabled: true, pageEnabled: true });
+const baseline = ref<Snapshot>();
+const agreedEndpoint = ref('');
+const modelAllowed = ref(false);
+const allSelection = ref(false);
+const changingSelectionScope = ref(false);
+const selectionScopeMessage = ref('');
+const privacyUrl = browser.runtime.getURL('/privacy.html');
+const loading = ref(true);
+const loadError = ref(false);
+const saving = ref(false);
+const saved = ref(false);
+const saveError = ref('');
+const addressError = ref('');
+const modelError = ref('');
+const fetchingModels = ref(false);
+const fetchedModels = reactive<Record<string, string[]>>({});
+const revealKey = ref(false);
+const addressInput = ref<HTMLInputElement>();
+const modelInput = ref<HTMLInputElement>();
+
+const selectedProvider = computed(() => providers.find((provider) => provider.id === providerId.value));
+const activeDraft = computed(() => drafts[providerId.value]);
+const keyRequired = computed(() => requiresApiKey(activeDraft.value?.baseUrl ?? ''));
+/** 预置模型在前（带备注），再接从服务拉取到的 */
+const modelChoices = computed<{ id: string; note?: string }[]>(() => {
+  const preset = selectedProvider.value?.models ?? [];
+  const fetched = fetchedModels[providerId.value] ?? [];
+  return [...preset, ...fetched.filter((id) => !preset.some((choice) => choice.id === id)).map((id) => ({ id }))];
+});
+const draftUrl = computed(() => parseModelUrl(activeDraft.value?.baseUrl ?? ''));
+const draftEndpoint = computed(() => draftUrl.value ? normalizeBaseUrl(draftUrl.value.href) : '');
+const agrees = computed({
+  get: () => Boolean(draftEndpoint.value && agreedEndpoint.value === draftEndpoint.value),
+  set: (checked: boolean) => { agreedEndpoint.value = checked ? draftEndpoint.value : ''; },
+});
+const needsModelPermission = computed(() => agrees.value && !modelAllowed.value);
+const canFetchModels = computed(() => !fetchingModels.value && agrees.value
+  && (!keyRequired.value || Boolean(activeDraft.value?.apiKey.trim())));
+const fetchModelsHint = computed(() => {
+  if (!draftEndpoint.value) return '填写有效的 API 地址后才能获取模型。';
+  const missingKey = keyRequired.value && !activeDraft.value?.apiKey.trim();
+  if (missingKey && !agrees.value) return '填写 API Key 并勾选数据授权后，即可获取模型。';
+  if (missingKey) return '填写 API Key 后即可获取模型。';
+  if (!agrees.value) return '勾选数据授权后即可获取模型。';
+  return '';
+});
+const dirty = computed(() => {
+  if (!baseline.value) return false;
+  return JSON.stringify(snapshot()) !== JSON.stringify(baseline.value);
 });
 
-async function save() {
-  saving.value = true;
-  saveError.value = '';
-  rememberCurrentKey();
-  rememberModel();
+const testingTranslation = ref(false);
+const testTranslation = ref('');
+const testError = ref('');
+const testHint = computed(() => {
+  if (!draftEndpoint.value) return '请填写有效的 API 地址。';
+  if (!activeDraft.value?.model.trim()) return '请填写模型名称。';
+  if (keyRequired.value && !activeDraft.value.apiKey.trim()) return '请填写 API Key。';
+  if (!agrees.value) return '请确认上方的数据用途。';
+  if (needsModelPermission.value) return '请保存更改并允许 Chrome 访问该服务。';
+  if (dirty.value) return '请先保存更改，再测试翻译。';
+  return '';
+});
+
+watch([dirty, baseline], () => {
+  testTranslation.value = '';
+  testError.value = '';
+});
+
+async function checkTranslation() {
+  if (testHint.value || testingTranslation.value) return;
+  const testedSettings = baseline.value;
+  testingTranslation.value = true;
+  testTranslation.value = '';
+  testError.value = '';
   try {
+    const response = await browser.runtime.sendMessage({ type: 'TEST_TRANSLATION' }) as TranslateBatchResponse | undefined;
+    if (dirty.value || baseline.value !== testedSettings) return;
+    if (!response) {
+      testError.value = '扩展后台没有响应，请重试。';
+    } else if (!response.ok) {
+      testError.value = response.error.message;
+    } else if (!response.results[0]) {
+      testError.value = '模型没有返回译文，请检查所选模型后重试。';
+    } else {
+      testTranslation.value = response.results[0];
+    }
+  } catch {
+    if (!dirty.value && baseline.value === testedSettings) testError.value = '无法连接扩展后台，请重试。';
+  } finally {
+    testingTranslation.value = false;
+  }
+}
+
+async function load() {
+  loading.value = true;
+  loadError.value = false;
+  try {
+    const settings = await loadSettings();
+    const { llm } = settings;
+    const currentUrl = normalizeBaseUrl(llm.baseUrl);
+    const preset = providers.find(
+      (provider) => provider.id !== 'custom' && normalizeBaseUrl(provider.baseUrl) === currentUrl,
+    );
+    providerId.value = preset?.id ?? 'custom';
+
+    for (const provider of providers) {
+      const active = provider.id === providerId.value;
+      const model = active ? llm.model : llm.modelByProvider?.[provider.id] ?? provider.models[0]?.id ?? '';
+      drafts[provider.id] = {
+        baseUrl: active ? llm.baseUrl : provider.id === 'custom' ? llm.customBaseUrl ?? '' : provider.baseUrl,
+        apiKey: active ? llm.apiKey : llm.keys?.[provider.id] ?? '',
+        model,
+        customModel: !provider.models.some((choice) => choice.id === model),
+      };
+    }
+    form.targetLang = settings.targetLang;
+    form.selectionEnabled = settings.selection.enabled;
+    form.pageEnabled = settings.page.enabled;
+    agreedEndpoint.value = hasModelConsent(settings) ? currentUrl : '';
+    const model = parseModelUrl(currentUrl);
+    modelAllowed.value = Boolean(model && await browser.permissions.contains({ origins: [hostPermission(model)] }));
+    allSelection.value = await isAllSelectionEnabled();
+    baseline.value = snapshot();
+  } catch {
+    loadError.value = true;
+  } finally {
+    loading.value = false;
+  }
+}
+
+function snapshot(): Snapshot {
+  return {
+    providerId: providerId.value,
+    baseUrl: normalizeBaseUrl(activeDraft.value?.baseUrl ?? ''),
+    customBaseUrl: normalizeBaseUrl(drafts.custom?.baseUrl ?? ''),
+    consentEndpoint: agrees.value ? agreedEndpoint.value : '',
+    credentials: Object.fromEntries(providers.map(({ id }) => [
+      id,
+      { apiKey: drafts[id]?.apiKey.trim() ?? '', model: drafts[id]?.model.trim() ?? '' },
+    ])),
+    targetLang: form.targetLang.trim() || '中文',
+    selectionEnabled: form.selectionEnabled,
+    pageEnabled: form.pageEnabled,
+  };
+}
+
+function chooseProvider(event: Event) {
+  const previousEndpoint = draftEndpoint.value;
+  providerId.value = (event.target as HTMLSelectElement).value;
+  if (draftEndpoint.value !== previousEndpoint) {
+    agreedEndpoint.value = '';
+    modelAllowed.value = false;
+  }
+  revealKey.value = false;
+  clearErrors();
+}
+
+async function chooseModel(event: Event) {
+  const draft = activeDraft.value;
+  if (!draft) return;
+  const value = (event.target as HTMLSelectElement).value;
+  draft.customModel = value === OTHER_MODEL;
+  if (draft.customModel) {
+    await nextTick();
+    modelInput.value?.focus();
+  } else {
+    draft.model = value;
+  }
+}
+
+function changeCustomAddress(event: Event) {
+  const draft = drafts.custom;
+  if (!draft) return;
+  const input = (event.target as HTMLInputElement).value;
+  if (normalizeBaseUrl(input) !== normalizeBaseUrl(draft.baseUrl)) {
+    draft.apiKey = '';
+    agreedEndpoint.value = '';
+    modelAllowed.value = false;
+    delete fetchedModels.custom;
+    draft.customModel = true;
+  }
+  draft.baseUrl = input;
+}
+
+function requestModelPermission(url: URL): Promise<boolean> {
+  return browser.permissions.request({ origins: [hostPermission(url)] });
+}
+
+function clearErrors() {
+  addressError.value = '';
+  modelError.value = '';
+  saveError.value = '';
+}
+
+/** 用当前草稿里的地址和 Key 向服务拉取模型列表，供下拉框选择 */
+async function fetchModels() {
+  const draft = activeDraft.value;
+  const url = draftUrl.value;
+  if (!draft || !url || !canFetchModels.value) return;
+  const id = providerId.value;
+  fetchingModels.value = true;
+  modelError.value = '';
+  try {
+    if (!(await requestModelPermission(url))) {
+      modelError.value = '未授权访问此模型服务。';
+      return;
+    }
+    modelAllowed.value = true;
+    const response = await requestListModels(draft.baseUrl.trim(), draft.apiKey.trim());
+    if (!response.ok) {
+      modelError.value = `获取模型列表失败：${response.error}`;
+    } else if (response.models.length === 0) {
+      modelError.value = '服务没有返回任何模型。';
+    } else {
+      fetchedModels[id] = response.models;
+      // 手填的模型名服务端也有，就改回下拉选择
+      if (draft.customModel && response.models.includes(draft.model.trim())) draft.customModel = false;
+    }
+  } catch {
+    modelError.value = '模型服务授权失败，请重试。';
+  } finally {
+    fetchingModels.value = false;
+  }
+}
+
+async function changeSelectionScope() {
+  if (changingSelectionScope.value) return;
+  const enableAll = !allSelection.value;
+  changingSelectionScope.value = true;
+  selectionScopeMessage.value = '';
+  try {
+    if (!(await setAllSelectionEnabled(enableAll))) {
+      selectionScopeMessage.value = '未授予网站访问权限，仍使用逐站模式。';
+      return;
+    }
+    selectionScopeMessage.value = enableAll
+      ? '已授权所有网站。已打开的网页可能需要刷新。'
+      : '已切回逐站模式。';
+  } catch {
+    selectionScopeMessage.value = '未能完成权限更改，请在 Chrome 扩展管理中检查网站访问权限。';
+  } finally {
+    allSelection.value = await isAllSelectionEnabled().catch(() => allSelection.value);
+    const model = draftUrl.value;
+    modelAllowed.value = Boolean(model && await browser.permissions.contains({ origins: [hostPermission(model)] }).catch(() => false));
+    await refreshContentSettings().catch(() => undefined);
+    changingSelectionScope.value = false;
+  }
+}
+
+async function save() {
+  if (changingSelectionScope.value) return;
+  const previous = baseline.value;
+  const draft = activeDraft.value;
+  if (!previous || !draft || (!dirty.value && !needsModelPermission.value) || saving.value) return;
+  const next = snapshot();
+
+  const customAddressChanged = next.customBaseUrl !== previous.customBaseUrl;
+  const activeCustom = next.providerId === 'custom';
+  const validateActiveAddress = activeCustom;
+  const validateStoredAddress = !activeCustom && customAddressChanged && Boolean(next.customBaseUrl);
+  if ((validateActiveAddress || validateStoredAddress) && !parseModelUrl(next.customBaseUrl)) {
+    if (activeCustom) {
+      addressError.value = next.customBaseUrl
+        ? '云端 API 地址必须使用 HTTPS。本机 Ollama 可使用 11434 端口的 HTTP。'
+        : '请填写 API 地址。';
+    } else {
+      saveError.value = '自定义服务的 API 地址格式不正确，请切换到自定义服务查看。';
+    }
+    addressInput.value?.focus();
+    return;
+  }
+
+  const keys: Record<string, string> = {};
+  const modelByProvider: Record<string, string> = {};
+  for (const { id } of providers) {
+    const entry = next.credentials[id];
+    const original = previous.credentials[id];
+    if (!entry || !original) continue;
+    if (entry.apiKey !== original.apiKey) keys[id] = entry.apiKey;
+    if (entry.model !== original.model) modelByProvider[id] = entry.model;
+  }
+  const credentials = next.credentials[next.providerId];
+  const previousCredentials = previous.credentials[previous.providerId];
+  if (!credentials || !previousCredentials) return;
+
+  const providerChanged = next.providerId !== previous.providerId;
+  const activeChanged = providerChanged
+    || next.baseUrl !== previous.baseUrl
+    || credentials.apiKey !== previousCredentials.apiKey
+    || credentials.model !== previousCredentials.model;
+  const llm: Partial<Settings['llm']> = {};
+  if (activeChanged) {
+    Object.assign(llm, { baseUrl: next.baseUrl, apiKey: credentials.apiKey, model: credentials.model });
+    keys[next.providerId] = credentials.apiKey;
+    modelByProvider[next.providerId] = credentials.model;
+  }
+  if (providerChanged) {
+    const previousDraft = next.credentials[previous.providerId] ?? previousCredentials;
+    keys[previous.providerId] = previousDraft.apiKey;
+    modelByProvider[previous.providerId] = previousDraft.model;
+  }
+  if (Object.keys(keys).length) llm.keys = keys;
+  if (Object.keys(modelByProvider).length) llm.modelByProvider = modelByProvider;
+  if (customAddressChanged || (previous.providerId === 'custom' && !activeCustom)) {
+    llm.customBaseUrl = next.customBaseUrl;
+  }
+
+  saving.value = true;
+  clearErrors();
+  try {
+    if (next.consentEndpoint && draftUrl.value) {
+      if (!(await requestModelPermission(draftUrl.value))) {
+        saveError.value = '未授权访问此模型服务，本次更改尚未保存。';
+        return;
+      }
+      modelAllowed.value = true;
+    }
     await saveSettings({
-      llm: {
-        baseUrl: normalizeBaseUrl(form.baseUrl),
-        apiKey: form.apiKey.trim(),
-        model: form.model.trim(),
-        keys: { ...keyring, [providerId.value]: form.apiKey.trim() },
-        modelByProvider: { ...modelByProvider },
-      },
-      targetLang: form.targetLang.trim() || '中文',
-      selection: { enabled: form.selectionEnabled },
-      page: { enabled: form.pageEnabled },
+      ...(next.consentEndpoint !== previous.consentEndpoint
+        ? { consent: next.consentEndpoint ? { endpoint: next.consentEndpoint, id: crypto.randomUUID() } : null }
+        : {}),
+      ...(Object.keys(llm).length ? { llm } : {}),
+      ...(next.targetLang !== previous.targetLang ? { targetLang: next.targetLang } : {}),
+      ...(next.selectionEnabled !== previous.selectionEnabled ? { selection: { enabled: next.selectionEnabled } } : {}),
+      ...(next.pageEnabled !== previous.pageEnabled ? { page: { enabled: next.pageEnabled } } : {}),
     });
-    flash('已保存');
-  } catch (err) {
-    saveError.value = err instanceof Error ? err.message : String(err);
+    draft.baseUrl = next.baseUrl;
+    draft.apiKey = credentials.apiKey;
+    draft.model = credentials.model;
+    form.targetLang = next.targetLang;
+    baseline.value = next;
+    saved.value = true;
+    revealKey.value = false;
+  } catch {
+    saveError.value = '保存失败，请重试。';
   } finally {
     saving.value = false;
   }
 }
 
-function rememberCurrentKey() {
-  keyring[providerId.value] = form.apiKey.trim();
+function onBeforeUnload(event: BeforeUnloadEvent) {
+  if (!dirty.value) return;
+  event.preventDefault();
+  event.returnValue = true;
 }
 
-function rememberModel() {
-  const model = form.model.trim();
-  if (model) modelByProvider[providerId.value] = model;
-}
+onMounted(() => {
+  void load();
+  window.addEventListener('beforeunload', onBeforeUnload);
+});
 
-function syncProviderFromUrl() {
-  const matched = providers.find((item) => normalizeBaseUrl(item.baseUrl) === normalizeBaseUrl(form.baseUrl));
-  providerId.value = matched?.id ?? 'custom';
-  const known = matched?.models.some((item) => item.id === form.model) ?? false;
-  customModel.value = Boolean(matched && matched.models.length > 0 && !known);
-}
-
-function onProviderChange(event: Event) {
-  const next = (event.target as HTMLSelectElement).value;
-  rememberCurrentKey();
-  rememberModel();
-  providerId.value = next;
-  const provider = providers.find((item) => item.id === next);
-  if (!provider) return;
-  form.baseUrl = provider.baseUrl;
-  form.apiKey = keyring[next] ?? '';
-  const remembered = modelByProvider[next];
-  if (provider.models.length === 0) {
-    form.model = remembered ?? '';
-    customModel.value = true;
-  } else if (remembered && provider.models.some((item) => item.id === remembered)) {
-    form.model = remembered;
-    customModel.value = false;
-  } else if (remembered) {
-    form.model = remembered;
-    customModel.value = true;
-  } else {
-    form.model = provider.models[0].id;
-    customModel.value = false;
-  }
-  void persistLlm(`已切换到${provider.name}`);
-}
-
-function pickModel(model: ModelChoice) {
-  customModel.value = false;
-  form.model = model.id;
-  void persistLlm(`已切换为 ${model.id}`);
-}
-
-function useOtherModel() {
-  customModel.value = true;
-}
-
-function isModelOn(id: string) {
-  return !customModel.value && form.model === id;
-}
-
-async function persistLlm(message: string) {
-  rememberCurrentKey();
-  rememberModel();
-  saveError.value = '';
-  try {
-    await saveSettings({
-      llm: {
-        baseUrl: normalizeBaseUrl(form.baseUrl),
-        apiKey: form.apiKey.trim(),
-        model: form.model.trim(),
-        keys: { ...keyring },
-        modelByProvider: { ...modelByProvider },
-      },
-    });
-    form.baseUrl = normalizeBaseUrl(form.baseUrl);
-    flash(message);
-  } catch (err) {
-    saveError.value = err instanceof Error ? err.message : String(err);
-  }
-}
-
-function flash(message: string) {
-  tip.value = message;
-  window.setTimeout(() => {
-    if (tip.value === message) tip.value = '';
-  }, 2000);
-}
-
-/** 侧边栏顶栏已经显示扩展名，页内不再重复标题。embed 是嵌在网页右侧的白栏 */
-const inSidePanel = location.pathname.endsWith('sidepanel.html');
-const embedded = new URLSearchParams(location.search).has('embed');
-if (embedded) document.documentElement.dataset.uctEmbed = '1';
+onUnmounted(() => {
+  window.removeEventListener('beforeunload', onBeforeUnload);
+});
 </script>
 
 <template>
-  <div class="panel" :class="{ docked: inSidePanel, embed: embedded }">
-    <header v-if="!inSidePanel" class="head">
-      <h1>设置</h1>
+  <form
+    class="settings"
+    :aria-busy="loading || saving || changingSelectionScope"
+    @submit.prevent="save"
+    @input="clearErrors"
+  >
+    <header class="heading">
+      <img class="brand" src="/icon/48.png" alt="" width="40" height="40" />
+      <div>
+        <span class="brand-name">超叔翻译</span>
+        <h1>设置</h1>
+      </div>
     </header>
 
-    <div class="body">
-      <section class="section">
-        <h2>翻译服务</h2>
-        <label class="field">
-          <span class="field-label">服务</span>
-          <select class="select" :value="providerId" @change="onProviderChange">
+    <main v-if="loading || loadError" class="body">
+      <div class="card load-state">
+        <p v-if="loading" role="status">正在读取设置…</p>
+        <template v-else>
+          <p role="alert">无法读取设置</p>
+          <button type="button" class="quiet-button" @click="load">重新读取</button>
+        </template>
+      </div>
+    </main>
+
+    <fieldset v-else-if="activeDraft" class="body fields" :disabled="saving || fetchingModels || changingSelectionScope">
+      <section class="card" aria-labelledby="reading-title">
+        <h2 id="reading-title">阅读偏好</h2>
+        <div class="field">
+          <label for="target-language">目标语言</label>
+          <input
+            id="target-language"
+            v-model="form.targetLang"
+            type="text"
+            placeholder="中文"
+            aria-describedby="language-hint"
+          />
+          <p id="language-hint" class="hint">可填写任意语言，例如 中文 或 English。</p>
+        </div>
+        <div class="toggles">
+          <ToggleSwitch v-model="form.selectionEnabled" label="划词翻译（全局）" description="开启后，可在已授权的网站选中文字进行翻译。" />
+          <div class="selection-scope" role="group" aria-labelledby="selection-scope-title">
+            <div>
+              <h3 id="selection-scope-title">划词适用网站：{{ allSelection ? '所有网站' : '仅单独启用的网站' }}</h3>
+              <p id="selection-scope-hint" class="hint">所有网站模式只需授权一次。仅选中文字不会发送数据，点击翻译才会发送待译文字。</p>
+            </div>
+            <button type="button" class="quiet-button" aria-describedby="selection-scope-hint" @click="changeSelectionScope">
+              {{ changingSelectionScope ? '处理中…' : allSelection ? '切回逐站启用' : '在所有网站启用' }}
+            </button>
+            <p v-if="selectionScopeMessage" class="hint selection-scope-message" role="status">{{ selectionScopeMessage }}</p>
+          </div>
+          <ToggleSwitch v-model="form.pageEnabled" label="整页翻译" description="允许翻译当前网页" />
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="service-title">
+        <h2 id="service-title">翻译服务</h2>
+        <div class="field">
+          <label for="provider">服务商</label>
+          <select id="provider" :value="providerId" @change="chooseProvider">
             <option v-for="provider in providers" :key="provider.id" :value="provider.id">
               {{ provider.name }}
             </option>
-            <option value="custom">自定义</option>
           </select>
-        </label>
-
-        <div v-if="activeProvider && activeProvider.models.length" class="models">
-          <span class="field-label">模型</span>
-          <button
-            v-for="model in activeProvider.models"
-            :key="model.id"
-            type="button"
-            :class="['model', { on: isModelOn(model.id) }]"
-            :aria-pressed="isModelOn(model.id)"
-            @click="pickModel(model)"
-          >
-            <span class="model-id">{{ model.id }}</span>
-            <span v-if="model.note" class="note">{{ model.note }}</span>
-          </button>
-          <button type="button" :class="['model', { on: customModel }]" :aria-pressed="customModel" @click="useOtherModel">
-            其他模型
-          </button>
         </div>
 
-        <label v-if="providerId === 'custom'" class="field">
-          <span class="field-label">API 地址</span>
-          <input v-model="form.baseUrl" type="text" placeholder="https://open.bigmodel.cn/api/paas/v4" spellcheck="false" />
-          <span class="hint">末尾会自动补 /v1；Ollama 填 http://localhost:11434</span>
-        </label>
-
-        <label v-if="showModelInput" class="field">
-          <span class="field-label">模型名称</span>
+        <div v-if="providerId === 'custom'" class="field">
+          <label for="address">API 地址</label>
           <input
-            v-model="form.model"
+            id="address"
+            ref="addressInput"
+            :value="activeDraft.baseUrl"
+            @input="changeCustomAddress"
+            class="endpoint"
             type="text"
-            :placeholder="activeProvider?.id === 'ollama' ? 'qwen2.5:7b' : 'mimo-v2.6-flash'"
+            inputmode="url"
+            placeholder="https://api.example.com/v1"
+            :aria-invalid="Boolean(addressError) || undefined"
+            :aria-describedby="addressError ? 'address-error' : 'address-hint'"
+            autocomplete="off"
             spellcheck="false"
-            @change="persistLlm('已保存模型')"
           />
-          <span v-if="activeProvider?.id === 'ollama'" class="hint">填本机已经 pull 过的模型名</span>
-        </label>
+          <p id="address-hint" class="hint">填入 OpenAI 兼容的 HTTPS 地址。本机 Ollama 可使用 11434 端口的 HTTP。</p>
+          <p v-if="addressError" id="address-error" class="hint save-error" role="alert">{{ addressError }}</p>
+        </div>
 
-        <label v-if="activeProvider?.needsKey !== false" class="field">
-          <span class="field-label">API Key</span>
-          <input v-model="form.apiKey" type="password" placeholder="sk-..." spellcheck="false" autocomplete="off" />
-          <span class="hint">只存在这台浏览器里。换服务时会记住各自的 Key</span>
-        </label>
-      </section>
+        <div v-if="keyRequired" class="field">
+          <label for="api-key">API Key</label>
+          <div class="key-field">
+            <input
+              id="api-key"
+              v-model="activeDraft.apiKey"
+              class="endpoint"
+              :type="revealKey ? 'text' : 'password'"
+              placeholder="填入服务商提供的 Key"
+              autocomplete="off"
+              spellcheck="false"
+              aria-describedby="key-hint"
+            />
+            <button
+              type="button"
+              class="quiet-button key-button"
+              aria-controls="api-key"
+              @click="revealKey = !revealKey"
+            >
+              {{ revealKey ? '隐藏' : '显示' }}
+            </button>
+          </div>
+          <p id="key-hint" class="hint">每个服务的 Key 分开保存，仅保存在当前浏览器。</p>
+        </div>
 
-      <section class="section">
-        <h2>翻译行为</h2>
-        <label class="field">
-          <span class="field-label">目标语言</span>
-          <input v-model="form.targetLang" type="text" placeholder="中文" />
-          <span class="hint">写进提示词，如「中文」「English」</span>
-        </label>
+        <div class="data-consent" role="group" aria-labelledby="privacy-title">
+          <h3 id="privacy-title">数据授权</h3>
+          <p v-if="draftEndpoint" id="consent-endpoint" class="hint">接收地址：<strong class="endpoint">{{ draftEndpoint }}</strong></p>
+          <p v-else class="hint">填写有效的 API 地址后才能授权。</p>
+          <p id="data-sent" class="hint">翻译时会发送待译文字。整页翻译期间，新加载的正文也可能发送。<template v-if="keyRequired">API Key 用于鉴权。</template></p>
+          <p id="model-list-data" class="hint">获取模型列表不会发送网页文字。<template v-if="keyRequired">服务商按其政策处理数据，费用由服务商决定。</template></p>
+          <label class="consent-check">
+            <input
+              v-model="agrees"
+              type="checkbox"
+              :disabled="!draftEndpoint"
+              aria-describedby="consent-endpoint data-sent model-list-data"
+            />
+            <span>{{ keyRequired ? '我同意向所选服务发送待译文字和所需的 API Key' : '我同意向所选服务发送待译文字' }}</span>
+          </label>
+          <a :href="privacyUrl" target="_blank" rel="noopener">查看隐私政策</a>
+        </div>
 
-        <div class="toggles">
-          <ToggleSwitch v-model="form.selectionEnabled" label="划词翻译" />
-          <ToggleSwitch v-model="form.pageEnabled" label="整页翻译" />
+        <div class="field">
+          <label for="model">模型</label>
+          <div class="key-field">
+            <select id="model" :value="activeDraft.customModel ? OTHER_MODEL : activeDraft.model" :aria-describedby="fetchModelsHint ? 'fetch-models-hint' : undefined" @change="chooseModel">
+              <option v-for="model in modelChoices" :key="model.id" :value="model.id">
+                {{ model.id }}{{ model.note ? ' · ' + model.note : '' }}
+              </option>
+              <option :value="OTHER_MODEL">自定义模型</option>
+            </select>
+            <button
+              type="button"
+              class="quiet-button key-button"
+              :disabled="!canFetchModels"
+              @click="fetchModels"
+            >
+              {{ fetchingModels ? '获取中…' : '获取模型' }}
+            </button>
+          </div>
+          <p v-if="modelError" class="hint save-error" role="alert">{{ modelError }}</p>
+          <p v-if="fetchModelsHint" id="fetch-models-hint" class="hint">{{ fetchModelsHint }}</p>
+        </div>
+
+        <div v-if="activeDraft.customModel" class="field">
+          <label for="model-name">模型名称</label>
+          <input
+            id="model-name"
+            ref="modelInput"
+            v-model="activeDraft.model"
+            class="endpoint"
+            type="text"
+            :placeholder="keyRequired ? '填入服务商提供的模型名称' : '例如 qwen2.5:7b'"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <p v-if="!keyRequired" class="hint">填入本机已下载的模型名称。</p>
+        </div>
+
+        <div class="translation-check">
+          <button type="button" class="quiet-button" :disabled="Boolean(testHint) || testingTranslation" aria-describedby="translation-check-hint" @click="checkTranslation">
+            {{ testingTranslation ? '正在测试…' : '测试翻译' }}
+          </button>
+          <p id="translation-check-hint" class="hint">{{ testHint || '使用已保存的配置，仅发送下方示例，不读取网页。' }}</p>
+          <p class="translation-sample" lang="en">{{ TEST_TRANSLATION_TEXT }}</p>
+          <div role="status">
+            <p v-if="testTranslation" class="translation-sample">{{ testTranslation }}</p>
+          </div>
+          <p v-if="testError" class="hint save-error" role="alert">{{ testError }}</p>
         </div>
       </section>
-    </div>
+    </fieldset>
 
-    <footer class="foot">
-      <button type="button" class="primary" :disabled="saving" @click="save">
-        {{ saving ? '保存中…' : '保存' }}
-      </button>
-      <span v-if="tip" class="tip ok">{{ tip }}</span>
-      <span v-if="saveError" class="tip err">{{ saveError }}</span>
+    <footer v-if="baseline" class="footer">
+      <div class="footer-inner">
+        <div class="status" aria-live="polite">
+          <span v-if="saveError" class="save-error" role="alert">{{ saveError }}</span>
+          <span v-else-if="saving">正在保存…</span>
+          <span v-else-if="dirty" class="dirty">有未保存的更改</span>
+          <span v-else-if="saved" class="saved">已保存</span>
+          <span v-else-if="needsModelPermission">保存以授权访问翻译服务</span>
+          <span v-else>无未保存的更改</span>
+        </div>
+        <button type="submit" class="save" :disabled="saving || fetchingModels || changingSelectionScope || (!dirty && !needsModelPermission)">保存更改</button>
+      </div>
     </footer>
-  </div>
+  </form>
+
 </template>
 
-<style>
-html,
-body,
-#app {
-  height: 100%;
-  margin: 0;
-}
-body {
-  background: #e7eaef;
-  color: #1f2328;
-  font-family: system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif;
-}
-html[data-uct-embed],
-html[data-uct-embed] body {
-  background: #fff;
-}
-</style>
-
 <style scoped>
-.panel {
-  margin-left: auto;
-  width: min(380px, 100%);
-  height: 100%;
-  background: #fff;
-  border-left: 1px solid #e5e7eb;
-  box-shadow: -12px 0 28px rgba(15, 23, 42, 0.06);
+.settings {
+  --content-width: 772px;
+  --gutter: 26px;
+  min-height: 100vh;
   display: flex;
   flex-direction: column;
+  background: var(--uct-bg);
+  color: var(--uct-ink);
+  font-family: var(--uct-font);
+  line-height: 1.5;
 }
-.panel.docked {
-  width: 100%;
-  border-left: none;
-  box-shadow: none;
+
+.translation-check {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  margin-block-start: 16px;
+  padding-block-start: 12px;
 }
-.head {
-  padding: 18px 18px 14px;
-  border-bottom: 1px solid #eef0f3;
-}
-h1 {
+.translation-sample {
   margin: 0;
-  font-size: 18px;
+  padding-inline-start: 10px;
+  border-inline-start: 2px solid var(--uct-accent);
+  overflow-wrap: anywhere;
+}
+
+.data-consent {
+  display: grid;
+  gap: 6px;
+  margin-block: 14px;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--uct-bg);
+}
+.data-consent h3 {
+  margin: 0;
+  font-size: 13px;
   font-weight: 650;
 }
-.body {
-  flex: 1;
-  overflow: auto;
-  padding: 4px 18px 18px;
-}
-.docked .body {
-  padding-top: 16px;
-}
-.panel.embed .body {
-  padding-top: 40px;
-}
-.section {
-  padding: 16px 0;
-}
-.section + .section {
-  border-top: 1px solid #eef0f3;
-}
-.section h2 {
-  margin: 0 0 12px;
-  font-size: 13px;
-  font-weight: 600;
-}
-.models {
+.consent-check {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-bottom: 14px;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
 }
-.model {
+.consent-check input {
+  flex: none;
+  margin: 3px 0 0;
+  accent-color: var(--uct-accent);
+}
+.data-consent a {
+  justify-self: start;
+  color: var(--uct-accent);
+  font-size: 13px;
+}
+
+.heading,
+.body,
+.footer-inner {
+  width: min(100%, var(--content-width));
+  margin-inline: auto;
+  box-sizing: border-box;
+}
+
+.heading {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 39px var(--gutter) 23px;
+}
+
+.brand {
+  flex: none;
+  border-radius: 12px;
+}
+
+.brand-name {
+  display: block;
+  color: var(--uct-muted);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+h1 {
+  margin: 2px 0 0;
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1.15;
+}
+
+.body {
+  min-inline-size: 0;
+  flex: 1 0 auto;
+  border: 0;
+  padding: 0 var(--gutter) 26px;
+}
+
+.fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  align-items: start;
+  gap: 16px;
+}
+
+.card {
+  padding: 21px;
+  border: 1px solid var(--uct-line);
+  border-radius: 16px;
+  background: var(--uct-surface);
+}
+
+h2 {
+  margin: 0 0 16px;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.field {
+  min-width: 0;
+  display: grid;
+  gap: 5px;
+}
+
+.field + .field {
+  margin-top: 14px;
+}
+
+.field label {
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.field input,
+.field select {
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 40px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--uct-line);
+  border-radius: 8px;
+  background: var(--uct-surface);
+  color: var(--uct-ink);
+  font: inherit;
+  font-size: 13px;
+}
+
+.field select {
+  appearance: none;
+  cursor: pointer;
+  padding-right: 28px;
+  background-image:
+    linear-gradient(45deg, transparent 40%, currentColor 40% 60%, transparent 60%),
+    linear-gradient(-45deg, transparent 40%, currentColor 40% 60%, transparent 60%);
+  background-position: right 15px center, right 10px center;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+}
+
+@media (forced-colors: active) {
+  .field select {
+    appearance: auto;
+    background-image: none;
+  }
+}
+
+.field input::placeholder {
+  color: var(--uct-muted);
+}
+
+.field input:focus,
+.field select:focus {
+  border-color: var(--uct-accent);
+}
+
+.hint {
+  margin: 0;
+  color: var(--uct-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.endpoint,
+.field .endpoint {
+  font-family: var(--uct-mono);
+  font-size: 12px;
+}
+
+.key-field {
+  display: flex;
+  gap: 6px;
+}
+
+.key-field input,
+.key-field select {
+  flex: 1;
+}
+
+.quiet-button:disabled {
+  color: var(--uct-muted);
+  cursor: default;
+}
+
+.quiet-button,
+.save {
+  min-height: 36px;
+  padding: 7px 13px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 650;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.quiet-button {
+  border-color: var(--uct-line);
+  background: var(--uct-surface);
+  color: var(--uct-accent);
+}
+
+.quiet-button:hover:not(:disabled) {
+  background: var(--uct-accent-soft);
+}
+
+.key-button {
+  min-height: 40px;
+  flex: none;
+}
+
+.toggles {
+  display: grid;
+  margin-top: 14px;
+}
+
+.toggles > * {
+  border-top: 1px solid var(--uct-line);
+}
+
+.selection-scope {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 10px 0;
+}
+
+.selection-scope > div {
+  flex: 1 1 240px;
+}
+
+.selection-scope h3 {
+  margin: 0 0 4px;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.selection-scope-message {
+  flex-basis: 100%;
+}
+
+.footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  margin-top: auto;
+  border-top: 1px solid var(--uct-line);
+  background: var(--uct-surface);
+}
+
+.footer-inner {
+  min-height: 68px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  width: 100%;
-  border: 1px solid #e5e7eb;
-  border-radius: 8px;
-  background: #fff;
-  padding: 8px 10px;
-  font-size: 13px;
-  text-align: left;
-  cursor: pointer;
-}
-.model.on {
-  border-color: #4f7cff;
-  background: #f3f6ff;
-  color: #1e3a8a;
-}
-.model-id {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12px;
-}
-.model:focus-visible {
-  outline: 2px solid #4f7cff66;
-  outline-offset: 1px;
-}
-.note {
-  font-size: 11px;
-  color: #16a34a;
-}
-.select {
-  width: 100%;
-  box-sizing: border-box;
-  border: 1px solid #d0d7de;
-  border-radius: 6px;
-  padding: 8px 10px;
-  font-size: 13px;
-  background: #fff;
-}
-.select:focus {
-  outline: 2px solid #4f7cff33;
-  border-color: #4f7cff;
-}
-.field {
-  display: block;
-  margin-bottom: 12px;
-}
-.field-label {
-  display: block;
-  font-size: 12px;
-  font-weight: 500;
-  margin-bottom: 4px;
-}
-.field input {
-  width: 100%;
-  box-sizing: border-box;
-  border: 1px solid #d0d7de;
-  border-radius: 6px;
-  padding: 8px 10px;
-  font-size: 13px;
-}
-.field input:focus {
-  outline: 2px solid #4f7cff33;
-  border-color: #4f7cff;
-}
-.hint {
-  display: block;
-  font-size: 11px;
-  color: #6b7280;
-  margin-top: 4px;
-}
-.toggles {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding-top: 2px;
-}
-.foot {
-  display: flex;
-  align-items: center;
   gap: 10px;
-  padding: 12px 18px;
-  border-top: 1px solid #eef0f3;
-  background: #fff;
+  padding: 10px var(--gutter);
 }
-.primary {
-  background: #4f7cff;
-  color: #fff;
-  border: none;
-  border-radius: 6px;
-  padding: 8px 18px;
+
+.status,
+.load-state {
+  color: var(--uct-muted);
   font-size: 13px;
-  cursor: pointer;
 }
-.primary:disabled {
-  opacity: 0.6;
+
+.load-state p {
+  margin: 0;
 }
-.primary:focus-visible {
-  outline: 2px solid #4f7cff66;
-  outline-offset: 2px;
+
+.load-state button {
+  margin-top: 12px;
 }
-.tip {
-  font-size: 12px;
+
+.dirty {
+  color: var(--uct-ink);
 }
-.tip.ok {
-  color: #16a34a;
+
+.saved {
+  color: var(--uct-accent);
+  font-weight: 650;
 }
-.tip.err {
-  color: #dc2626;
+
+.save-error {
+  color: var(--uct-error);
+}
+
+.save {
+  flex: none;
+  min-width: 96px;
+  min-height: 40px;
+  background: var(--uct-accent);
+  color: #fff;
+}
+
+.save:hover:not(:disabled) {
+  filter: brightness(.92);
+}
+
+.save:disabled {
+  background: var(--uct-accent-soft);
+  color: var(--uct-muted);
+  cursor: default;
+}
+
+@media (min-width: 601px) {
+  .settings .body {
+    flex-grow: 0;
+    padding-bottom: 14px;
+  }
+
+  .settings .footer {
+    margin-top: 0;
+    border: 0;
+    background: var(--uct-bg);
+  }
+
+  .settings .footer-inner {
+    width: calc(min(100%, var(--content-width)) - 2 * var(--gutter));
+    min-height: 61px;
+    padding-inline: 21px;
+    border: 1px solid var(--uct-line);
+    border-radius: 12px;
+    background: var(--uct-surface);
+  }
+}
+
+@media (max-width: 600px) {
+  .settings {
+    --gutter: 15px;
+  }
+
+  .heading {
+    padding-top: 22px;
+    padding-bottom: 17px;
+  }
+
+  .fields {
+    gap: 10px;
+    padding-bottom: 14px;
+  }
+
+  .card {
+    padding: 15px;
+    border-radius: 12px;
+  }
+
+  h2 {
+    margin-bottom: 13px;
+  }
+
+  .footer-inner {
+    min-height: 60px;
+  }
 }
 </style>

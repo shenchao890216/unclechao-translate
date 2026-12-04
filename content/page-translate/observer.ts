@@ -42,6 +42,10 @@ export function initPageObserver(ctx: ContentScriptContext, hooks: PageObserverH
   });
 
   observer.observe(document.body, { childList: true, subtree: true });
+  ctx.onInvalidated(() => {
+    observer.disconnect();
+    window.clearTimeout(timer);
+  });
 
   // 路由变化兜底（纯路由切换、DOM 大部分复用的场景）
   ctx.addEventListener(window, 'wxt:locationchange', (event) => {

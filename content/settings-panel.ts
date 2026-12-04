@@ -1,16 +1,15 @@
 const HOST_ID = 'uct-settings-host';
+let releasePanel: (() => void) | undefined;
 
-/**
- * 在网页右侧铺一条通高白栏，避开浏览器侧边栏自带的灰标题。
- * 再点一次「设置」、点关闭或按 Esc 都会收起。
- */
-export function toggleSettingsPanel(): void {
+export function openSettingsPanel(): void {
   const existing = document.getElementById(HOST_ID);
   if (existing) {
-    existing.remove();
+    existing.shadowRoot?.querySelector('iframe')?.focus();
     return;
   }
+  releasePanel?.();
 
+  const previousFocus = document.activeElement;
   const host = document.createElement('div');
   host.id = HOST_ID;
   host.setAttribute('translate', 'no');
@@ -19,64 +18,93 @@ export function toggleSettingsPanel(): void {
     <style>
       :host {
         position: fixed;
-        top: 0;
-        right: 0;
+        inset: 0 0 0 auto;
         z-index: 2147483646;
+        display: block;
         width: min(380px, 100vw);
-        height: 100vh;
+        height: 100dvh;
+        color-scheme: light;
       }
       .sheet {
         position: relative;
         width: 100%;
         height: 100%;
-        background: #fff;
-        box-shadow: -12px 0 28px rgba(15, 23, 42, 0.08);
+        background: #f5f7fc;
+        box-shadow: -12px 0 40px #1f293726;
       }
       iframe {
         display: block;
         width: 100%;
         height: 100%;
         border: 0;
-        background: #fff;
+        background: #f5f7fc;
       }
       .close {
         position: absolute;
-        top: 8px;
-        right: 8px;
-        z-index: 1;
-        width: 28px;
-        height: 28px;
+        top: 12px;
+        right: 14px;
+        width: 36px;
+        height: 36px;
         padding: 0;
-        border: 0;
-        border-radius: 6px;
+        border: 1px solid #dce4f2;
+        border-radius: 9px;
         background: #fff;
-        color: #1f2328;
-        font: 18px/28px system-ui, sans-serif;
+        color: #1f2937;
+        font: 22px/1 system-ui, sans-serif;
         cursor: pointer;
       }
       .close:hover {
-        background: #f3f4f6;
+        color: #315fd7;
+        background: #eaf0ff;
+      }
+      .close:focus-visible {
+        outline: 2px solid #315fd7;
+        outline-offset: 2px;
       }
     </style>
-    <div class="sheet">
-      <iframe title="UncleChao Translate 设置"></iframe>
-      <button type="button" class="close" aria-label="关闭">×</button>
-    </div>
+    <aside class="sheet" aria-label="超叔翻译设置">
+      <iframe title="超叔翻译设置"></iframe>
+      <button type="button" class="close" aria-label="关闭设置">×</button>
+    </aside>
   `;
 
-  const frame = shadow.querySelector('iframe');
-  if (frame) frame.src = `${browser.runtime.getURL('/sidepanel.html')}?embed=1`;
+  const frame = shadow.querySelector('iframe')!;
+  const frameOrigin = `chrome-extension://${browser.runtime.id}`;
+  const listeners = new AbortController();
+  const options = { signal: listeners.signal };
+  let loaded = false;
 
-  const close = (): void => host.remove();
-  shadow.querySelector('.close')?.addEventListener('click', close);
-  const onKey = (event: KeyboardEvent): void => {
-    if (event.key !== 'Escape') return;
-    close();
-  };
-  window.addEventListener('keydown', onKey, true);
-  host.addEventListener('DOMNodeRemovedFromDocument', () => {
-    window.removeEventListener('keydown', onKey, true);
-  });
+  function close() {
+    listeners.abort();
+    host.remove();
+    releasePanel = undefined;
+    if (previousFocus instanceof HTMLElement && previousFocus.isConnected) previousFocus.focus();
+  }
 
+  function requestClose() {
+    if (!loaded) {
+      close();
+      return;
+    }
+    frame.contentWindow?.postMessage({ type: 'UCT_REQUEST_CLOSE_SETTINGS' }, frameOrigin);
+  }
+
+  releasePanel = close;
+  frame.addEventListener('load', () => {
+    loaded = true;
+    frame.focus();
+  }, options);
+  shadow.querySelector('.close')?.addEventListener('click', requestClose, options);
+  window.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !event.defaultPrevented) {
+      requestClose();
+    }
+  }, { ...options, capture: true });
+  window.addEventListener('message', (event) => {
+    if (event.source !== frame.contentWindow || event.origin !== frameOrigin) return;
+    if (event.data?.type === 'UCT_CLOSE_SETTINGS') close();
+  }, options);
+
+  frame.src = `${browser.runtime.getURL('/sidepanel.html')}?embed=1`;
   document.documentElement.append(host);
 }

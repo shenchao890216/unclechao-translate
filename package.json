@@ -1,8 +1,8 @@
 {
   "name": "unclechao-translate",
-  "description": "基于 LLM 的划词翻译、整页双语翻译与 YouTube 字幕翻译",
+  "description": "基于 LLM 的划词翻译与整页双语翻译",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
     "dev": "wxt",

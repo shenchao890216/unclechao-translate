@@ -22,9 +22,10 @@ import type { TextBlock } from '@/utils/types';
  */
 export async function scheduleTranslation(
   blocks: TextBlock[],
+  consentId: string,
   isCancelled: () => boolean,
   onTranslated?: (sourceText: string, translated: string) => void,
-  onFailed?: (sourceText: string) => void,
+  onFailed?: (sourceText: string, reason?: string) => void,
 ): Promise<void> {
   const batches = makeBatches(blocks);
   let index = 0;
@@ -36,7 +37,7 @@ export async function scheduleTranslation(
         if (isCancelled()) return;
         const batch = batches[index++];
         if (!batch) return;
-        await translateOneBatch(batch, isCancelled, onTranslated, onFailed);
+        await translateOneBatch(batch, consentId, isCancelled, onTranslated, onFailed);
       }
     }),
   );
@@ -44,9 +45,10 @@ export async function scheduleTranslation(
 
 async function translateOneBatch(
   batch: TextBlock[],
+  consentId: string,
   isCancelled: () => boolean,
   onTranslated?: (sourceText: string, translated: string) => void,
-  onFailed?: (sourceText: string) => void,
+  onFailed?: (sourceText: string, reason?: string) => void,
 ): Promise<void> {
   const queued = batch.filter((block) => !block.hold);
   for (const block of batch) {
@@ -59,7 +61,9 @@ async function translateOneBatch(
     showTranslatingPlaceholder(block);
   }
   if (queued.length === 0) return;
-  const response = await requestTranslateBatch(queued.map((block) => block.sourceText));
+  const response = await requestTranslateBatch(
+    queued.map((block) => block.sourceText), 'page', { source: 'page', consentId }, isCancelled,
+  );
 
   // 请求在途期间用户已关闭/重启翻译：丢弃结果，避免注入到已清理的页面
   if (isCancelled()) return;
@@ -79,10 +83,11 @@ async function translateOneBatch(
         if (!block.host.isConnected || hasRenderedTranslation(block.host)) return;
         injectTranslation(block, result);
       } else {
+        const reason = '返回结果缺失或为空';
         block.state = 'failed';
-        onFailed?.(block.sourceText);
+        onFailed?.(block.sourceText, reason);
         if (!block.host.isConnected || hasRenderedTranslation(block.host)) return;
-        injectFailurePlaceholder(block, '返回结果缺失或为空');
+        injectFailurePlaceholder(block, reason);
       }
     });
   } else {
@@ -93,7 +98,7 @@ async function translateOneBatch(
         continue;
       }
       block.state = 'failed';
-      onFailed?.(block.sourceText);
+      onFailed?.(block.sourceText, response.error.message);
       if (!block.host.isConnected || hasRenderedTranslation(block.host)) continue;
       injectFailurePlaceholder(block, response.error.message);
     }
