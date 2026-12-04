@@ -22,6 +22,7 @@ import type { TextBlock } from '@/utils/types';
  */
 export async function scheduleTranslation(
   blocks: TextBlock[],
+  consentId: string,
   isCancelled: () => boolean,
   onTranslated?: (sourceText: string, translated: string) => void,
   onFailed?: (sourceText: string) => void,
@@ -36,7 +37,7 @@ export async function scheduleTranslation(
         if (isCancelled()) return;
         const batch = batches[index++];
         if (!batch) return;
-        await translateOneBatch(batch, isCancelled, onTranslated, onFailed);
+        await translateOneBatch(batch, consentId, isCancelled, onTranslated, onFailed);
       }
     }),
   );
@@ -44,6 +45,7 @@ export async function scheduleTranslation(
 
 async function translateOneBatch(
   batch: TextBlock[],
+  consentId: string,
   isCancelled: () => boolean,
   onTranslated?: (sourceText: string, translated: string) => void,
   onFailed?: (sourceText: string) => void,
@@ -59,7 +61,9 @@ async function translateOneBatch(
     showTranslatingPlaceholder(block);
   }
   if (queued.length === 0) return;
-  const response = await requestTranslateBatch(queued.map((block) => block.sourceText));
+  const response = await requestTranslateBatch(
+    queued.map((block) => block.sourceText), 'page', { source: 'page', consentId }, isCancelled,
+  );
 
   // 请求在途期间用户已关闭/重启翻译：丢弃结果，避免注入到已清理的页面
   if (isCancelled()) return;

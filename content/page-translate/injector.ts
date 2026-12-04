@@ -5,62 +5,71 @@ const PAGE_STYLE_ID = 'uct-page-style';
 const PAGE_NOTICE_ID = 'uct-page-notice';
 
 const PAGE_STYLE = `
-  .uct-tl {
+  :is([data-uct-target-id], [data-uct-selection]).uct-tl {
     display: block;
     font: inherit;
-    color: #3b5bdb;
-    border-left: 2px solid #91a7ff;
-    padding-left: 0.5em;
-    margin: 0.25em 0;
+    color: inherit;
+    border-inline-start: 2px solid #7897f2;
+    padding-inline-start: 0.65em;
+    margin-block: 0.3em 0.45em;
+    overflow-wrap: anywhere;
   }
-  .uct-failed {
-    font: inherit;
-    display: block;
-    color: #adb5bd;
-    font-size: 0.85em;
-    margin: 0.25em 0;
-  }
-  .uct-pending {
+  :is([data-uct-target-id], [data-uct-selection]):is(.uct-failed, .uct-pending) {
     display: block;
     font: inherit;
     font-size: 0.85em;
-    color: #868e96;
-    margin: 0.25em 0;
+    color: inherit;
+    margin-block: 0.3em 0.45em;
+    overflow-wrap: anywhere;
   }
-  .uct-pending::before {
+  :is([data-uct-target-id], [data-uct-selection]):is(.uct-failed, .uct-pending)::before,
+  #${PAGE_NOTICE_ID}[data-uct-busy]::before {
     content: '';
     display: inline-block;
-    width: 0.45em;
-    height: 0.45em;
-    margin-right: 0.4em;
+    inline-size: 0.45em;
+    block-size: 0.45em;
+    margin-inline-end: 0.5em;
     border-radius: 50%;
-    background: #748ffc;
-    vertical-align: 0.05em;
-    animation: uct-pulse 1s ease-in-out infinite;
+    background: #7897f2;
+    vertical-align: 0.1em;
   }
-  @keyframes uct-pulse {
-    50% { opacity: 0.25; }
+  :is([data-uct-target-id], [data-uct-selection]).uct-failed::before {
+    background: #c05f68;
   }
   .uct-mode-source [data-uct-target-id] { display: none !important; }
   .uct-mode-target [data-uct-src-id] { display: none !important; }
-  @media (prefers-color-scheme: dark) {
-    .uct-tl { color: #748ffc; border-left-color: #4c6ef5; }
-    .uct-failed { color: #6b7280; }
-    .uct-pending { color: #9ca3af; }
+  #${PAGE_NOTICE_ID} {
+    position: fixed;
+    z-index: 2147483647;
+    inset-inline-start: 16px;
+    bottom: 16px;
+    box-sizing: border-box;
+    max-inline-size: min(320px, calc(100% - 32px));
+    padding: 10px 13px;
+    border: 1px solid #7897f2;
+    border-radius: 10px;
+    background: #1f2937;
+    color: #fff;
+    font: 500 13px/1.5 system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+    overflow-wrap: anywhere;
+    box-shadow: 0 5px 18px rgba(31, 41, 55, 0.2);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    :is([data-uct-target-id], [data-uct-selection]).uct-pending::before,
+    #${PAGE_NOTICE_ID}[data-uct-busy]::before { animation: uct-pulse 1.2s ease-in-out infinite; }
+  }
+  @keyframes uct-pulse {
+    50% { opacity: 0.3; }
   }
 `;
 
-/** 向页面注入整页翻译样式（幂等），关闭翻译时移除 */
+/** 整页翻译和划词译文共用样式，页面内只注入一次 */
 export function injectPageStyles(): void {
   if (document.getElementById(PAGE_STYLE_ID)) return;
   const style = document.createElement('style');
   style.id = PAGE_STYLE_ID;
   style.textContent = PAGE_STYLE;
   document.head.append(style);
-}
-
-export function removePageStyles(): void {
-  document.getElementById(PAGE_STYLE_ID)?.remove();
 }
 
 const PENDING_CLASS = 'uct-pending';
@@ -87,7 +96,7 @@ export function injectTranslation(block: TextBlock, text: string): void {
   markHost(block);
 }
 
-/** 灰色失败占位，悬停显示错误信息 */
+/** 显示失败说明，悬停查看完整原因 */
 export function injectFailurePlaceholder(block: TextBlock, reason: string): void {
   const placeholder = document.createElement('span');
   placeholder.className = 'uct-failed';
@@ -162,24 +171,14 @@ export function hasTranslationSlot(el: Element): boolean {
 
 /** 页面上给出状态。persistent 为真时不自动消失（翻译进行中） */
 export function showPageNotice(message: string, persistent = false): void {
-  document.getElementById(PAGE_NOTICE_ID)?.remove();
+  hidePageNotice();
+  injectPageStyles();
   const el = document.createElement('div');
   el.id = PAGE_NOTICE_ID;
+  el.setAttribute('role', 'status');
   el.setAttribute('translate', 'no');
+  el.toggleAttribute('data-uct-busy', persistent);
   el.textContent = message;
-  el.style.cssText = [
-    'position:fixed',
-    'z-index:2147483647',
-    'left:16px',
-    'bottom:16px',
-    'max-width:320px',
-    'padding:10px 12px',
-    'border-radius:8px',
-    'background:#1f2328',
-    'color:#fff',
-    'font:13px/1.5 system-ui,-apple-system,sans-serif',
-    'box-shadow:0 8px 24px rgba(0,0,0,.2)',
-  ].join(';');
   document.documentElement.append(el);
   if (!persistent) {
     window.setTimeout(() => el.remove(), 4500);
@@ -200,7 +199,7 @@ export function hidePageNotice(): void {
 
 /** 清理页面上所有译文与宿主标记（关闭整页翻译） */
 export function clearTranslations(): void {
-  document.getElementById(PAGE_NOTICE_ID)?.remove();
+  hidePageNotice();
   for (const el of document.querySelectorAll(`[${TARGET_ID_ATTR}]`)) {
     el.remove();
   }
@@ -208,7 +207,6 @@ export function clearTranslations(): void {
     el.removeAttribute(SRC_ID_ATTR);
     el.classList.remove(HOST_CLASS);
   }
-  removePageStyles();
 }
 
 /** 三视图切换：documentElement 上切类，纯 CSS 生效 */

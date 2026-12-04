@@ -7,6 +7,7 @@ import {
   SKIP_TAGS,
 } from '@/utils/constants';
 import type { TextBlock } from '@/utils/types';
+import { isRenderedBlock } from '@/content/block-element';
 import { isSelectionTranslatedText } from '@/content/selection/inline';
 import { hasTranslationSlot } from './injector';
 
@@ -313,9 +314,7 @@ function isInlineRendered(el: Element): boolean {
 
 /** 块级判定：标签白名单优先，computed display 兜底 */
 function isBlockElement(el: Element): boolean {
-  if (BLOCK_TAGS.has(el.tagName)) return true;
-  const display = window.getComputedStyle(el).display;
-  return /^(block|list-item|table-cell|table-caption|flow-root|flex|grid)/.test(display);
+  return BLOCK_TAGS.has(el.tagName) || isRenderedBlock(el);
 }
 
 /** 叶子块：收集子树全部文本节点（跳过剪枝子树与空白节点） */

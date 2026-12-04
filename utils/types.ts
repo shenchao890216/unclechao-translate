@@ -4,6 +4,8 @@ export type ViewMode = 'dual' | 'source' | 'target';
 export interface LlmSettings {
   /** OpenAI 兼容端点，如 https://api.deepseek.com/v1 */
   baseUrl: string;
+  /** 切换到预设服务后仍保留的自定义服务地址 */
+  customBaseUrl?: string;
   apiKey: string;
   model: string;
   /** 按服务商记住的 Key。切换服务时换上，不冲掉另一家已经填过的 */
@@ -15,6 +17,7 @@ export interface LlmSettings {
 export interface Settings {
   version: number;
   llm: LlmSettings;
+  consent?: { endpoint: string; id: string } | null;
   /** 目标语言显示名，直接拼入 system prompt，如「中文」 */
   targetLang: string;
   selection: { enabled: boolean };
@@ -46,6 +49,18 @@ export interface TranslateBatchRequest {
   type: 'TRANSLATE_BATCH';
   items: string[];
   kind?: TranslateKind;
+  authorization?: TranslationAuthorization;
+}
+
+export interface TranslationAuthorization {
+  source: 'page' | 'selection';
+  consentId: string;
+}
+
+export interface ContentSettings {
+  consentId: string;
+  selectionEnabled: boolean;
+  page: Settings['page'];
 }
 
 /** results 与 items 等长对齐，null 表示该条失败（降级显示） */
@@ -67,12 +82,24 @@ export type FetchYouTubeCaptionsResponse =
   | { ok: true; text: string }
   | { ok: false; error: string };
 
-/** background → content：来自快捷键 / popup */
+/** options → background：用设置页里尚未保存的地址和 Key 拉取模型列表 */
+export interface ListModelsRequest {
+  type: 'LIST_MODELS';
+  baseUrl: string;
+  apiKey?: string;
+}
+
+export type ListModelsResponse = { ok: true; models: string[] } | { ok: false; error: string };
+
+export interface TabTranslationState {
+  pageActive: boolean;
+}
+
+/** background / popup → content */
 export type ContentMessage =
-  | { type: 'TOGGLE_PAGE_TRANSLATE' }
-  | { type: 'TOGGLE_VIDEO_TRANSLATE' }
-  | { type: 'TOGGLE_SETTINGS' }
-  | { type: 'SET_VIEW_MODE'; mode: ViewMode };
+  | { type: 'GET_TRANSLATION_STATE' }
+  | { type: 'SET_PAGE_TRANSLATE'; enabled: boolean }
+  | { type: 'REFRESH_CONTENT_SETTINGS' };
 
 // ---------- 整页翻译 ----------
 

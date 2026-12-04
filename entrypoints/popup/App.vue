@@ -1,225 +1,563 @@
 <script lang="ts" setup>
 import { computed, onMounted, ref } from 'vue';
-import { getActiveTab, sendToActiveTab } from '@/utils/messaging';
-import { loadSettings, saveSettings } from '@/utils/settings';
-import type { ViewMode } from '@/utils/types';
-import { isYouTubeWatchUrl } from '@/utils/youtube';
+import { getActiveTab, getTabTranslationState, refreshContentSettings, setPageTranslation } from '@/utils/messaging';
+import { hasModelConsent, isLlmConfigured, loadSettings, parseModelUrl, saveSettings } from '@/utils/settings';
+import type { Settings, TabTranslationState, ViewMode } from '@/utils/types';
+import { hostPermission, isAllSelectionEnabled, isSelectionSiteEnabled, parsePageUrl, setSelectionSite } from '@/utils/sites';
 
-const llmReady = ref(false);
-const pageEnabled = ref(true);
-const viewMode = ref<ViewMode>('dual');
-const busy = ref(false);
-const actionError = ref('');
+const settings = ref<Settings>();
+const tab = ref<Browser.tabs.Tab>();
+const state = ref<TabTranslationState>({ pageActive: false });
+const loading = ref(true);
+const pending = ref<'page' | 'selection' | 'view' | 'settings'>();
+const error = ref('');
+const notice = ref('');
 const pageShortcut = ref('');
-const videoShortcut = ref('');
+const selectionActive = ref(false);
+const allSelection = ref(false);
+const modelAllowed = ref(false);
 
-const pageButtonLabel = computed(() =>
-  busy.value ? '正在开启…' : withShortcut('切换整页翻译', pageShortcut.value),
-);
-const videoButtonLabel = computed(() => withShortcut('翻译 YouTube 字幕', videoShortcut.value));
-
-const viewModes: { mode: ViewMode; label: string }[] = [
-  { mode: 'dual', label: '双语' },
-  { mode: 'source', label: '原文' },
-  { mode: 'target', label: '译文' },
+const brandIcon = browser.runtime.getURL('/icon/32.png');
+const pageUrl = computed(() => parsePageUrl(tab.value?.url));
+const sitePattern = computed(() => pageUrl.value ? hostPermission(pageUrl.value) : '');
+const pageName = computed(() => pageUrl.value?.host ?? '');
+const configured = computed(() => Boolean(settings.value && modelAllowed.value
+  && isLlmConfigured(settings.value.llm) && hasModelConsent(settings.value)));
+const setupDetail = computed(() => {
+  if (!settings.value || !isLlmConfigured(settings.value.llm)) return '在设置中填写服务地址、模型和所需的 API Key。';
+  if (!hasModelConsent(settings.value)) return '在设置中确认「数据授权」，保存并允许 Chrome 访问翻译服务。';
+  return '在设置中保存更改，并允许 Chrome 访问翻译服务。';
+});
+const selectionEnabled = computed(() => settings.value?.selection.enabled ?? false);
+const selectionStatus = computed(() => {
+  if (!selectionEnabled.value) return { label: '全局已关闭', hint: '先在设置中开启「划词翻译（全局）」。' };
+  if (!configured.value) return { label: '服务待配置', hint: '完成上方的翻译服务配置后，才能在本站使用划词。' };
+  if (allSelection.value) return selectionActive.value
+    ? { label: '所有网站已启用', hint: '无需单独启用本站。若选中文字后没看到翻译按钮，请刷新网页。' }
+    : { label: '本站未授权', hint: '已启用所有网站模式，但 Chrome 未允许访问本站。' };
+  return selectionActive.value
+    ? { label: '本站已启用', hint: '在此网站选中文字即可显示翻译按钮。' }
+    : { label: '本站未启用', hint: '全局划词已开启，还需单独启用此网站。' };
+});
+const pageEnabled = computed(() => settings.value?.page.enabled ?? false);
+const pageLabel = computed(() => {
+  if (pending.value === 'page') return state.value.pageActive ? '正在停止…' : '正在开启…';
+  return state.value.pageActive ? '停止整页翻译' : '翻译此页';
+});
+const viewModes: { mode: ViewMode; label: string; hint: string }[] = [
+  { mode: 'dual', label: '双语', hint: '原文和译文同时显示' },
+  { mode: 'source', label: '原文', hint: '只显示原文' },
+  { mode: 'target', label: '译文', hint: '只显示译文' },
 ];
 
 onMounted(async () => {
-  const [settings, commands] = await Promise.all([loadSettings(), browser.commands.getAll()]);
-  llmReady.value = Boolean(settings.llm.apiKey && settings.llm.model);
-  pageEnabled.value = settings.page.enabled;
-  viewMode.value = settings.page.viewMode;
-  pageShortcut.value = shortcutOf(commands, 'toggle-page-translate');
-  videoShortcut.value = shortcutOf(commands, 'toggle-video-translate');
+  try {
+    const [initialSettings, activeTab, commands] = await Promise.all([
+      loadSettings(),
+      getActiveTab(),
+      browser.commands.getAll().catch(() => []),
+    ]);
+    settings.value = initialSettings;
+    tab.value = activeTab;
+    pageShortcut.value = shortcutOf(commands, 'toggle-page-translate');
+    const model = parseModelUrl(initialSettings.llm.baseUrl);
+    modelAllowed.value = Boolean(model && await browser.permissions.contains({ origins: [hostPermission(model)] }));
+    if (activeTab?.id !== undefined && sitePattern.value) {
+      const pattern = sitePattern.value;
+      allSelection.value = await isAllSelectionEnabled();
+      [state.value, selectionActive.value] = await Promise.all([
+        getTabTranslationState(activeTab.id),
+        allSelection.value ? browser.permissions.contains({ origins: [pattern] }) : isSelectionSiteEnabled(pattern),
+      ]);
+    }
+  } catch {
+    error.value = '读取扩展状态失败，请重新打开弹窗。';
+  } finally {
+    loading.value = false;
+  }
 });
 
 function shortcutOf(commands: Browser.commands.Command[], name: string): string {
-  const shortcut = commands.find((command) => command.name === name)?.shortcut ?? '';
-  return shortcut.replaceAll('MacCtrl', 'Ctrl');
+  return (commands.find((command) => command.name === name)?.shortcut ?? '').replaceAll('MacCtrl', 'Ctrl');
 }
 
-function withShortcut(label: string, shortcut: string): string {
-  return shortcut ? `${label}（${shortcut}）` : label;
+async function toggleTranslation() {
+  const tabId = tab.value?.id;
+  if (tabId === undefined || pending.value) return;
+  pending.value = 'page';
+  error.value = '';
+  notice.value = '';
+  const enabling = !state.value.pageActive;
+  try {
+    if (!(await setPageTranslation(tabId, enabling))) {
+      error.value = '无法开始翻译，请检查设置后重试。';
+      return;
+    }
+    state.value = await getTabTranslationState(tabId);
+    if (enabling && !state.value.pageActive) notice.value = '此页没有找到可翻译的内容。';
+  } catch {
+    error.value = '无法连接当前网页，请刷新页面后重试。';
+  } finally {
+    pending.value = undefined;
+  }
 }
 
-async function toggleVideoTranslate() {
-  busy.value = true;
-  actionError.value = '';
-  const tab = await getActiveTab();
-  if (!isYouTubeWatchUrl(tab?.url)) {
-    busy.value = false;
-    actionError.value = '请先打开一个 YouTube 视频页。';
-    return;
-  }
-  const ok = await sendToActiveTab({ type: 'TOGGLE_VIDEO_TRANSLATE' });
-  busy.value = false;
-  if (!ok) {
-    actionError.value = '当前页面没有注入翻译脚本。请刷新 YouTube 页面后再试。';
-    return;
-  }
-  window.close();
-}
+async function toggleSiteSelection() {
+  const tabId = tab.value?.id;
+  const pattern = sitePattern.value;
+  if (tabId === undefined || !pattern || pending.value) return;
+  pending.value = 'selection';
+  error.value = '';
+  notice.value = '';
+  try {
+    if (!selectionActive.value && pageUrl.value) {
+      const query = new URLSearchParams({ site: pageUrl.value.origin, tab: String(tabId) });
+      await browser.tabs.create({ url: browser.runtime.getURL(`/site-access.html?${query}`), openerTabId: tabId });
+      window.close();
+      return;
+    }
 
-async function togglePageTranslate() {
-  busy.value = true;
-  actionError.value = '';
-  const ok = await sendToActiveTab({ type: 'TOGGLE_PAGE_TRANSLATE' });
-  busy.value = false;
-  if (!ok) {
-    actionError.value = '当前页面没有注入翻译脚本。请刷新页面后再试；浏览器内置页面无法翻译。';
-    return;
+    await setSelectionSite(pattern, false);
+    selectionActive.value = false;
+    const model = settings.value && parseModelUrl(settings.value.llm.baseUrl);
+    if (!model || hostPermission(model) !== pattern) await browser.permissions.remove({ origins: [pattern] });
+    await refreshContentSettings();
+  } catch {
+    error.value = '此网站的划词权限更新失败，请刷新页面后重试。';
+  } finally {
+    selectionActive.value = await isSelectionSiteEnabled(pattern).catch(() => selectionActive.value);
+    pending.value = undefined;
   }
-  window.close();
 }
 
 async function setViewMode(mode: ViewMode) {
-  viewMode.value = mode;
-  await sendToActiveTab({ type: 'SET_VIEW_MODE', mode });
-  await saveSettings({ page: { viewMode: mode } });
+  if (mode === settings.value?.page.viewMode || pending.value) return;
+  pending.value = 'view';
+  error.value = '';
+  try {
+    await saveSettings({ page: { viewMode: mode } });
+    if (settings.value) settings.value = { ...settings.value, page: { ...settings.value.page, viewMode: mode } };
+  } catch {
+    error.value = '显示方式保存失败，请重试。';
+  } finally {
+    pending.value = undefined;
+  }
 }
 
 async function openOptions() {
-  const ok = await sendToActiveTab({ type: 'TOGGLE_SETTINGS' });
-  if (ok) {
+  if (pending.value) return;
+  pending.value = 'settings';
+  error.value = '';
+  try {
+    await browser.runtime.openOptionsPage();
     window.close();
-    return;
+  } catch {
+    error.value = '设置打开失败，请重试。';
+  } finally {
+    pending.value = undefined;
   }
-  await browser.runtime.openOptionsPage();
 }
 </script>
 
 <template>
-  <div class="popup">
-    <header>
-      <span class="title">UncleChao Translate</span>
-      <button type="button" class="link" @click="openOptions">设置</button>
+  <main class="popup">
+    <header class="masthead">
+      <div class="brand">
+        <img :src="brandIcon" width="28" height="28" alt="" />
+        <h1>超叔翻译</h1>
+      </div>
+      <button type="button" class="settings-button" :disabled="Boolean(pending)" @click="openOptions">设置</button>
     </header>
 
-    <div v-if="!llmReady" class="warning">
-      尚未配置 API Key，
-      <button type="button" class="link" @click="openOptions">去设置</button>
-    </div>
+    <p v-if="loading" class="loading" role="status">正在读取当前页面…</p>
 
-    <div class="actions">
-      <button
-        type="button"
-        class="primary"
-        :disabled="busy || !pageEnabled"
-        :title="pageEnabled ? undefined : '整页翻译已在设置中关闭'"
-        @click="togglePageTranslate"
-      >
-        {{ pageButtonLabel }}
-      </button>
-      <button type="button" class="primary" :disabled="busy" @click="toggleVideoTranslate">
-        {{ videoButtonLabel }}
-      </button>
-    </div>
-    <div v-if="actionError" class="error">{{ actionError }}</div>
+    <template v-else-if="settings">
+      <aside v-if="!configured" class="setup" aria-label="配置翻译服务">
+        <div>
+          <p class="setup-title">翻译服务待配置</p>
+          <p class="setup-detail">{{ setupDetail }}</p>
+        </div>
+        <button type="button" :disabled="Boolean(pending)" @click="openOptions">配置翻译服务 <span aria-hidden="true">↗</span></button>
+      </aside>
 
-    <div class="row">
-      <span class="row-label">视图</span>
-      <div class="seg">
+      <section class="tool page-tool" aria-labelledby="page-title">
+        <div class="tool-head">
+          <h2 id="page-title">整页翻译</h2>
+          <span v-if="pageUrl && pageEnabled && (configured || state.pageActive)" class="status" :class="{ 'is-on': state.pageActive }" role="status">
+            {{ state.pageActive ? '已开启' : '未开启' }}
+          </span>
+        </div>
+        <p v-if="pageName" class="domain" :title="pageName">{{ pageName }}</p>
+        <p v-if="!pageUrl" class="tool-note">此页面无法翻译</p>
+        <p v-else-if="!pageEnabled" class="tool-note">整页翻译已在设置中关闭</p>
         <button
-          v-for="{ mode, label } in viewModes"
-          :key="mode"
+          v-else
           type="button"
-          :class="['seg-btn', { active: viewMode === mode }]"
-          @click="setViewMode(mode)"
+          class="action"
+          :class="{ 'action-stop': state.pageActive }"
+          :disabled="Boolean(pending) || (!configured && !state.pageActive)"
+          @click="toggleTranslation"
         >
-          {{ label }}
+          <span>{{ pageLabel }}</span>
+          <kbd v-if="pageShortcut && configured" aria-hidden="true">{{ pageShortcut }}</kbd>
+          <span v-else-if="configured && !pending" aria-hidden="true">→</span>
         </button>
-      </div>
-    </div>
-  </div>
+      </section>
+
+      <section v-if="pageUrl" class="tool" aria-labelledby="selection-title">
+        <div class="tool-head">
+          <h2 id="selection-title">划词翻译</h2>
+          <span class="status" :class="{ 'is-on': selectionActive && selectionEnabled && configured }">
+            {{ selectionStatus.label }}
+          </span>
+        </div>
+        <p class="tool-note">{{ selectionStatus.hint }}</p>
+        <button
+          v-if="!selectionEnabled"
+          type="button"
+          class="action action-stop"
+          :disabled="Boolean(pending)"
+          @click="openOptions"
+        >
+          前往划词设置
+        </button>
+        <button
+          v-if="!allSelection && (selectionActive || (selectionEnabled && configured))"
+          type="button"
+          class="action action-stop"
+          :disabled="Boolean(pending)"
+          @click="toggleSiteSelection"
+        >
+          {{ selectionActive ? '停用此网站划词' : '在此网站启用划词' }}
+        </button>
+      </section>
+
+      <section class="view" aria-labelledby="view-title">
+        <h2 id="view-title">显示方式</h2>
+        <div class="radios" role="radiogroup" aria-labelledby="view-title">
+          <label v-for="{ mode, label, hint } in viewModes" :key="mode" class="radio">
+            <input
+              type="radio"
+              name="view-mode"
+              :value="mode"
+              :checked="settings.page.viewMode === mode"
+              :disabled="Boolean(pending)"
+              @change="setViewMode(mode)"
+            >
+            <span class="radio-label">{{ label }}</span>
+            <span class="radio-hint">{{ hint }}</span>
+          </label>
+        </div>
+      </section>
+    </template>
+
+    <p v-if="notice" class="feedback" role="status">{{ notice }}</p>
+    <p v-if="error" class="feedback error" role="alert">{{ error }}</p>
+  </main>
 </template>
 
 <style scoped>
 .popup {
-  width: 320px;
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
   padding: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
+  line-height: 1.5;
 }
-header {
+
+h1, h2, p {
+  margin: 0;
+}
+
+.masthead, .brand, .tool-head, .action {
   display: flex;
   align-items: center;
+}
+
+.masthead, .tool-head, .action {
   justify-content: space-between;
 }
-.title {
-  font-size: 14px;
-  font-weight: 600;
-}
-.link {
-  border: none;
-  background: none;
-  color: #4f7cff;
-  cursor: pointer;
-  font-size: 13px;
-  padding: 0;
-}
-.warning {
-  font-size: 13px;
-  color: #b45309;
-  background: #fef3c7;
-  border-radius: 6px;
-  padding: 8px 10px;
-}
-.actions {
-  display: flex;
-  flex-direction: column;
+
+.masthead {
+  min-height: 34px;
   gap: 8px;
 }
-.primary {
-  flex: 1;
-  background: #4f7cff;
-  color: #fff;
-  border: none;
-  border-radius: 6px;
-  padding: 8px 0;
+
+.brand {
+  gap: 7px;
+}
+
+.brand img {
+  display: block;
+  width: 24px;
+  height: 24px;
+}
+
+h1 {
+  font-size: 16px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.settings-button {
+  flex: 0 0 auto;
+  border: 1px solid var(--uct-line);
+  border-radius: 9px;
+  background: var(--uct-surface);
+  color: var(--uct-ink);
+  padding: 5px 9px;
+  cursor: pointer;
   font-size: 13px;
+  white-space: nowrap;
+}
+
+.settings-button:hover:not(:disabled) {
+  border-color: var(--uct-accent);
+  color: var(--uct-accent);
+}
+
+.setup {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--uct-accent-soft);
+}
+
+.setup-title {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.setup-detail {
+  color: var(--uct-muted);
+  margin-top: 2px;
+  font-size: 12px;
+}
+
+.setup button {
+  padding: 0;
+  border: 0;
+  color: var(--uct-accent);
+  background: none;
+  font-size: 13px;
+  font-weight: 700;
   cursor: pointer;
 }
-.primary:disabled {
-  opacity: 0.6;
+
+.setup button:hover:not(:disabled) {
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
-.row {
+
+.tool {
+  border: 1px solid var(--uct-line);
+  border-radius: 14px;
+  background: var(--uct-surface);
+  min-width: 0;
+  padding: 12px;
+}
+
+.tool-head {
+  min-height: 23px;
+  gap: 6px;
+}
+
+.tool h2, .view h2 {
+  font-size: 14px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.domain {
+  margin-top: 2px;
+  color: var(--uct-muted);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.status {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--uct-muted);
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--uct-bg);
+  white-space: nowrap;
+}
+
+.status::before {
+  content: '';
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  width: 6px;
+  height: 6px;
+}
+
+.status.is-on {
+  color: var(--uct-accent);
+  background: var(--uct-accent-soft);
+}
+
+.status.is-on::before {
+  background: currentColor;
+}
+
+.action {
+  width: 100%;
+  min-height: 38px;
+  margin-top: 10px;
+  padding: 7px 11px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: var(--uct-accent);
+  color: white;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  text-align: left;
+  gap: 8px;
+  transition: background-color 120ms ease;
+}
+
+.action:hover:not(:disabled) {
+  background: var(--uct-accent-hover);
+}
+
+.action-stop {
+  border-color: var(--uct-line);
+  background: var(--uct-surface);
+  color: var(--uct-accent);
+}
+
+.action-stop:hover:not(:disabled) {
+  background: var(--uct-accent-soft);
+}
+
+.action:disabled {
+  color: var(--uct-muted);
+  background: var(--uct-bg);
+}
+
+kbd {
+  border: 1px solid currentColor;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font: 10px/1.5 var(--uct-mono);
+  opacity: 0.8;
+  white-space: nowrap;
+}
+
+.tool-note {
+  margin-top: 10px;
+  color: var(--uct-muted);
+  font-size: 13px;
+}
+
+.view {
+  padding: 2px 1px 0;
+}
+
+.view h2 {
+  margin-bottom: 7px;
+  padding-left: 2px;
+}
+
+.radios {
+  display: grid;
+  border: 1px solid var(--uct-line);
+  border-radius: 12px;
+  background: var(--uct-surface);
+  overflow: hidden;
+}
+
+.radio {
   display: flex;
   align-items: center;
-  gap: 10px;
-}
-.row-label {
-  font-size: 13px;
-  color: #6b7280;
-}
-.seg {
-  display: flex;
-  border: 1px solid #d0d7de;
-  border-radius: 6px;
-  overflow: hidden;
-  flex: 1;
-}
-.seg-btn {
-  flex: 1;
-  border: none;
-  background: #fff;
-  padding: 6px 0;
-  font-size: 12px;
+  gap: 8px;
+  min-height: 36px;
+  padding: 6px 12px;
   cursor: pointer;
-  color: #374151;
+  transition: background-color 120ms ease;
 }
-.seg-btn + .seg-btn {
-  border-left: 1px solid #d0d7de;
+
+.radio + .radio {
+  border-top: 1px solid var(--uct-bg);
 }
-.seg-btn.active {
-  background: #4f7cff;
-  color: #fff;
+
+.radio:hover {
+  background: var(--uct-accent-soft);
 }
-.error {
+
+.radio input {
+  flex: 0 0 auto;
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--uct-accent);
+  cursor: inherit;
+}
+
+.radio-label {
+  color: var(--uct-ink);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.radio:has(input:checked) .radio-label {
+  color: var(--uct-accent);
+}
+
+.radio-hint {
+  color: var(--uct-muted);
   font-size: 12px;
-  color: #dc2626;
-  background: #fef2f2;
-  border-radius: 6px;
-  padding: 8px 10px;
+  white-space: nowrap;
+}
+
+.radio:has(input:disabled) {
+  cursor: default;
+}
+
+.radio:has(input:disabled):hover {
+  background: transparent;
+}
+
+.loading, .feedback {
+  color: var(--uct-muted);
+  border-radius: 9px;
+  font-size: 13px;
+  padding: 10px 12px;
+  background: var(--uct-surface);
+}
+
+.feedback.error {
+  background: #f9e9e9;
+  color: var(--uct-error);
+}
+
+@media (max-width: 240px) {
+  .popup {
+    padding: 10px;
+  }
+
+  .tool {
+    padding: 10px;
+  }
+
+  .status {
+    padding-inline: 6px;
+  }
+
+  .status::before {
+    display: none;
+  }
 }
 </style>

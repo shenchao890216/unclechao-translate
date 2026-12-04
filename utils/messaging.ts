@@ -1,7 +1,13 @@
+import { injectContentScript } from './sites';
 import type {
   ContentMessage,
+  ContentSettings,
+  TranslationAuthorization,
   FetchYouTubeCaptionsRequest,
   FetchYouTubeCaptionsResponse,
+  ListModelsRequest,
+  ListModelsResponse,
+  TabTranslationState,
   TranslateBatchRequest,
   TranslateBatchResponse,
   TranslateError,
@@ -15,12 +21,14 @@ import type {
  */
 let translateTail: Promise<unknown> = Promise.resolve();
 
-/** content script → background：请求翻译一批文本（划词=单项数组，整页=N 项数组） */
+/** content script → background：请求翻译一批文本，结果顺序与输入一致 */
 export function requestTranslateBatch(
   items: string[],
   kind: TranslateKind = 'page',
+  authorization?: TranslationAuthorization,
+  isCancelled?: () => boolean,
 ): Promise<TranslateBatchResponse> {
-  const run = translateTail.then(() => sendTranslateBatch(items, kind));
+  const run = translateTail.then(() => sendTranslateBatch(items, kind, authorization, isCancelled));
   translateTail = run.then(
     () => undefined,
     () => undefined,
@@ -55,14 +63,33 @@ export async function requestYouTubeCaptions(
   return { ok: false, error: lastMessage };
 }
 
-async function sendTranslateBatch(
-  items: string[],
-  kind: TranslateKind,
-): Promise<TranslateBatchResponse> {
+/** options → background：拉取模型列表。请求里带未保存的地址和 Key */
+export async function requestListModels(baseUrl: string, apiKey?: string): Promise<ListModelsResponse> {
   let lastMessage = 'background 无响应';
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const request: TranslateBatchRequest = { type: 'TRANSLATE_BATCH', items, kind };
+      const request: ListModelsRequest = { type: 'LIST_MODELS', baseUrl, apiKey };
+      const response = (await browser.runtime.sendMessage(request)) as ListModelsResponse | undefined;
+      return response ?? { ok: false, error: lastMessage };
+    } catch (err) {
+      lastMessage = err instanceof Error ? err.message : String(err);
+      if (attempt === 0 && isClosedChannel(lastMessage)) continue;
+    }
+  }
+  return { ok: false, error: lastMessage };
+}
+
+async function sendTranslateBatch(
+  items: string[],
+  kind: TranslateKind,
+  authorization?: TranslationAuthorization,
+  isCancelled?: () => boolean,
+): Promise<TranslateBatchResponse> {
+  let lastMessage = 'background 无响应';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (isCancelled?.()) return unknownError('翻译已停止');
+    try {
+      const request: TranslateBatchRequest = { type: 'TRANSLATE_BATCH', items, kind, authorization };
       const response = (await browser.runtime.sendMessage(request)) as
         | TranslateBatchResponse
         | undefined;
@@ -84,103 +111,49 @@ function isClosedChannel(message: string): boolean {
   );
 }
 
-/** 获取当前活动标签页。popup 打开时 currentWindow 有时不是网页所在窗口，故再试 lastFocusedWindow */
 export async function getActiveTab(): Promise<Browser.tabs.Tab | undefined> {
-  const [current] = await browser.tabs.query({ active: true, currentWindow: true });
-  if (current?.id && current.url && !current.url.startsWith('chrome-extension://')) return current;
-  const [focused] = await browser.tabs.query({ active: true, lastFocusedWindow: true });
-  return focused ?? current;
+  const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+  return tab;
 }
 
-/** 整页翻译要进到正文 iframe；设置和字幕只作用于顶层页面 */
-function reachesEveryFrame(message: ContentMessage): boolean {
-  return message.type === 'TOGGLE_PAGE_TRANSLATE' || message.type === 'SET_VIEW_MODE';
+export async function getContentSettings(): Promise<ContentSettings> {
+  return browser.runtime.sendMessage({ type: 'GET_CONTENT_SETTINGS' }) as Promise<ContentSettings>;
 }
 
-/** 向指定标签页的 content script 发消息，失败（如 chrome:// 页无 content script）返回 false */
-export async function sendMessageToTab(
-  tabId: number,
-  message: ContentMessage,
-): Promise<boolean> {
-  return sendMessageToFrame(tabId, message, 0);
+export async function refreshContentSettings(): Promise<void> {
+  const tabs = await browser.tabs.query({});
+  await Promise.all(tabs.map(async ({ id }) => {
+    if (id === undefined) return;
+    await browser.tabs.sendMessage(id, { type: 'REFRESH_CONTENT_SETTINGS' }, { frameId: 0 }).catch(() => undefined);
+  }));
 }
 
-async function sendMessageToFrame(
-  tabId: number,
-  message: ContentMessage,
-  frameId: number,
-): Promise<boolean> {
+export async function getTabTranslationState(tabId: number): Promise<TabTranslationState> {
   try {
-    await browser.tabs.sendMessage(tabId, message, { frameId });
-    return true;
+    return await browser.tabs.sendMessage(tabId, { type: 'GET_TRANSLATION_STATE' }, { frameId: 0 });
   } catch {
-    return false;
+    return { pageActive: false };
   }
 }
 
-/** 向当前活动标签页发消息；页面里没有 content script 时补注入一次再重试 */
-export async function sendToActiveTab(message: ContentMessage): Promise<boolean> {
-  const tab = await getActiveTab();
-  if (!tab?.id) return false;
-  const frameIds = reachesEveryFrame(message) ? await listFrameIds(tab.id) : [0];
-  return deliverToFrames(tab.id, message, frameIds);
-}
-
-async function deliverToFrames(
-  tabId: number,
-  message: ContentMessage,
-  frameIds: number[],
-): Promise<boolean> {
-  const results = await Promise.all(frameIds.map((frameId) => sendMessageToFrame(tabId, message, frameId)));
-  const missing = frameIds.filter((_, index) => !results[index]);
-  if (missing.length === 0) return true;
-  if (!(await injectContentScript(tabId, missing))) return results.some(Boolean);
-  await new Promise((resolve) => setTimeout(resolve, 150));
-  const retried = await Promise.all(missing.map((frameId) => sendMessageToFrame(tabId, message, frameId)));
-  return results.some(Boolean) || retried.some(Boolean);
-}
-
-async function listFrameIds(tabId: number): Promise<number[]> {
+export async function setPageTranslation(tabId: number, enabled: boolean): Promise<boolean> {
+  const send = () => browser.tabs.sendMessage(
+    tabId, { type: 'SET_PAGE_TRANSLATE', enabled }, { frameId: 0 },
+  ) as Promise<boolean>;
   try {
-    const frames = await browser.webNavigation.getAllFrames({ tabId });
-    const ids = (frames ?? []).map((frame) => frame.frameId);
-    return ids.length > 0 ? ids : [0];
+    return await send();
   } catch {
-    return [0];
+    if (!enabled) return false;
+    await injectContentScript(tabId);
+    return send();
   }
 }
 
-/** 把 content script 注入到指定框架（已打开的页面在扩展重载后常常没有脚本） */
-export async function injectContentScript(tabId: number, frameIds: number[] = [0]): Promise<boolean> {
-  try {
-    await browser.scripting.executeScript({
-      target: { tabId, frameIds },
-      files: ['content-scripts/content.js'],
-    });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** 判断是否为 background → content 的指令消息 */
 export function isContentMessage(msg: unknown): msg is ContentMessage {
   if (typeof msg !== 'object' || msg === null) return false;
-  const type = (msg as { type?: unknown }).type;
-  if (
-    type === 'TOGGLE_PAGE_TRANSLATE' ||
-    type === 'TOGGLE_VIDEO_TRANSLATE' ||
-    type === 'TOGGLE_SETTINGS'
-  ) {
-    return true;
-  }
-  if (
-    type === 'SET_VIEW_MODE' &&
-    ['dual', 'source', 'target'].includes((msg as { mode?: unknown }).mode as string)
-  ) {
-    return true;
-  }
-  return false;
+  const { type, enabled } = msg as { type?: unknown; enabled?: unknown };
+  return type === 'GET_TRANSLATION_STATE' || type === 'REFRESH_CONTENT_SETTINGS'
+    || (type === 'SET_PAGE_TRANSLATE' && typeof enabled === 'boolean');
 }
 
 function unknownError(message: string): TranslateBatchResponse {

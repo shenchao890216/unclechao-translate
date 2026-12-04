@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>超叔翻译隐私政策</title>
+  <style>
+    body { margin: 3rem auto; padding: 0 1.25rem; max-width: 42rem; font: 1rem/1.75 system-ui, sans-serif; color: #213047; background: #fff; }
+    h1 { line-height: 1.25; }
+    h2 { margin-top: 1.8rem; font-size: 1.2rem; }
+    a { color: #254fbe; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>超叔翻译隐私政策</h1>
+  <p>本政策适用于超叔翻译（UncleChao Translate）Chrome 扩展 0.2.0。</p>
+
+  <h2>发送哪些数据</h2>
+  <p>当你点击划词翻译按钮时，扩展仅发送当前选区内的待译文字。开启整页翻译后，扩展会提取当前网页的可译正文，在页面继续加载内容或你继续滚动时，可能发送新增的待译段落。如果网站在同一页面内更新路由和正文，整页翻译可能继续处理新内容，直到你停止翻译、刷新或关闭网页。正文可能含有姓名、通信内容等信息。整页翻译仅处理当前顶层网页，并跳过表单输入框和可编辑区域。</p>
+  <p>扩展不会把网页地址、浏览历史、网页 Cookie 或表单输入值作为附加字段发送给模型。原文中已有的网址、邮箱或其他信息仍可能包含在待译文字中。</p>
+
+  <h2>接收方及用途</h2>
+  <p>待译文字、目标语言和模型信息由扩展直接发送至你确认的模型 API，用于生成译文。对于需要鉴权的云端服务，请求也会携带你提供的 API Key。使用「获取模型」时，扩展向该 API 查询模型列表，加上所需的鉴权信息，无需发送网页文字。</p>
+  <p>预设接收方包括小米 MiMo、智谱、DeepSeek、OpenAI、Kimi 月之暗面和你电脑上的 Ollama。本扩展还支持你自行指定的 OpenAI 兼容服务，接收方以设置页显示并经你同意的地址为准。云端请求使用 HTTPS。本机 Ollama 可通过回环地址访问，使用 HTTP 时不会携带 API Key。模型服务自行处理收到的数据及其保留期限，请查看你选用服务的隐私政策及条款。</p>
+
+  <h2>网站访问权限</h2>
+  <p>默认只在你单独启用的网站运行划词功能。你也可以在设置中一次性授权，在 Chrome 支持的所有 HTTP(S) 网页上使用划词。切回逐站模式会尝试撤回这项广泛权限；你也可以在 Chrome 扩展管理中检查和撤回权限。授予网站访问权限不会自动发送网页文字，模型的数据授权仍需单独确认。</p>
+
+  <h2>存储、保留与撤回</h2>
+  <p>API Key、模型配置、偏好和同意状态保存在本机的扩展存储中，扩展不会跨设备同步。译文与待译段落用于当前页面展示和临时处理，扩展不建立持久翻译历史。开发者运营的服务器不接收这些数据，扩展不将这些数据用于广告、追踪或销售。</p>
+  <p>你可以在设置中取消数据传输同意并保存，也可以在扩展弹窗停用当前网站的划词，或在 Chrome 扩展管理中撤销网站权限。你可以在设置中清空某个服务的 Key，或卸载扩展以删除其本地存储。模型服务已经接收的数据依该服务的政策处理。</p>
+
+  <h2>Chrome Web Store 数据使用承诺</h2>
+  <p>超叔翻译对用户数据的获取、使用和传输遵守 Chrome Web Store 用户数据政策，包括 Limited Use 要求。数据仅用于提供用户主动使用的翻译功能及其必要的配置操作。</p>
+  <p><a href="https://developer.chrome.com/docs/webstore/program-policies/limited-use">查看 Chrome Web Store Limited Use 政策</a></p>
+</main>
+</body>
+</html>

@@ -68,6 +68,10 @@ export class YouTubeSubtitleController {
     });
   }
 
+  get isActive(): boolean {
+    return this.active;
+  }
+
   setViewMode(mode: ViewMode): void {
     this.viewMode = mode;
     if (this.active) this.render();
