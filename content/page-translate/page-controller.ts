@@ -7,7 +7,9 @@ import {
   hasRenderedTranslation,
   hidePageNotice,
   injectPageStyles,
+  injectFailurePlaceholder,
   injectTranslation,
+  removeFailedPageSlot,
   removePageSlot,
   removePendingPageSlot,
   showPageNotice,
@@ -163,8 +165,12 @@ export class PageTranslationController {
   }
 
   private async runTranslation(blocks: TextBlock[], session: number): Promise<void> {
+    if (session !== this.session) return;
     const fresh = this.restoreCached(blocks);
-    if (fresh.length === 0 || session !== this.session) return;
+    if (fresh.length === 0) {
+      if (this.noticeDepth === 0) this.showFailedNotice();
+      return;
+    }
 
     this.noticeDepth++;
     if (this.noticeDepth === 1) showPageNotice('正在翻译…', true);
@@ -173,8 +179,35 @@ export class PageTranslationController {
     } finally {
       if (session !== this.session) return;
       this.noticeDepth = Math.max(0, this.noticeDepth - 1);
-      if (this.noticeDepth === 0) hidePageNotice();
+      if (this.noticeDepth === 0) this.showFailedNotice();
     }
+  }
+
+  private failedBlocks(): TextBlock[] {
+    return this.blocks.filter((block) => block.state === 'failed' && block.host.isConnected && !block.hold);
+  }
+
+  private showFailedNotice(): void {
+    const count = this.failedBlocks().length;
+    if (count === 0) {
+      hidePageNotice();
+      return;
+    }
+    showPageNotice(`有 ${count} 段未译。若提示权限或 API Key 问题，请先在设置中检查。`, false, () => this.retryFailed());
+  }
+
+  private retryFailed(): void {
+    if (!this.active || this.noticeDepth !== 0) return;
+    const blocks = this.failedBlocks();
+    if (blocks.length === 0) {
+      hidePageNotice();
+      return;
+    }
+    for (const block of blocks) {
+      removeFailedPageSlot(block);
+      block.state = 'translating';
+    }
+    void this.runTranslation(blocks, this.session);
   }
 
   private bindScroll(): void {
@@ -245,13 +278,20 @@ export class PageTranslationController {
         if (currentSession !== this.session) return;
         this.remember(source, translated);
       },
-      (source) => {
+      (source, reason) => {
         if (currentSession !== this.session) return;
         this.inflight.delete(source);
         const waiting = this.waiters.get(source) ?? [];
         this.waiters.delete(source);
         for (const block of waiting) {
-          if (block.state === 'translating') block.state = 'pending';
+          if (block.state !== 'translating') continue;
+          if (reason && !block.hold && block.host.isConnected && !hasRenderedTranslation(block.host)) {
+            block.state = 'failed';
+            injectFailurePlaceholder(block, reason);
+          } else {
+            block.state = 'pending';
+            removePendingPageSlot(block.host);
+          }
         }
       },
     );

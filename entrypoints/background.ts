@@ -4,7 +4,7 @@ import { getActiveTab, getTabTranslationState, refreshContentSettings, setPageTr
 import { hasModelConsent, isLlmConfigured, loadSettings, onSettingsChanged, parseModelUrl, protectSettings, writeSettings } from '@/utils/settings';
 import { hostPermission, isSelectionEnabled, parsePageUrl, removeRevokedSelectionSites } from '@/utils/sites';
 import { translateBatch } from '@/utils/translator';
-import type { ContentSettings, ListModelsRequest, TranslateBatchRequest } from '@/utils/types';
+import { TEST_TRANSLATION_TEXT, type ContentSettings, type ListModelsRequest, type Settings, type TranslateBatchRequest } from '@/utils/types';
 
 export default defineBackground(() => {
   const initialize = () => void protectSettings().catch(console.error);
@@ -32,6 +32,14 @@ export default defineBackground(() => {
       void readModelList(message).then(sendResponse).catch(() => {
         sendResponse({ ok: false, error: '无法读取模型列表。' });
       });
+      return true;
+    }
+
+    if (message.type === 'TEST_TRANSLATION' && sender.url === browser.runtime.getURL('/options.html') && sender.frameId === 0) {
+      void queueTranslation([TEST_TRANSLATION_TEXT], getTestSettings).then(
+        (results) => sendResponse({ ok: true, results }),
+        (error: unknown) => sendResponse({ ok: false, error: toTranslateError(error) }),
+      );
       return true;
     }
 
@@ -126,25 +134,43 @@ let requestChain = Promise.resolve();
 let notBefore = 0;
 
 function handleTranslateBatch(request: TranslateBatchRequest, page: URL): Promise<(string | null)[]> {
+  return queueTranslation(request.items, () => getAuthorizedSettings(request, page));
+}
+
+function queueTranslation(items: string[], readAuthorizedSettings: () => Promise<Settings>): Promise<(string | null)[]> {
   const job = requestChain.then(async () => {
     const wait = notBefore - Date.now();
     if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-    const settings = await getAuthorizedSettings(request, page);
+    const settings = await readAuthorizedSettings();
     const checkAccess = async () => {
-      const current = await getAuthorizedSettings(request, page);
-      if (settings.llm.apiKey !== current.llm.apiKey || settings.llm.model !== current.llm.model) {
+      const current = await readAuthorizedSettings();
+      if (settings.consent?.id !== current.consent?.id || settings.consent?.endpoint !== current.consent?.endpoint
+        || settings.llm.apiKey !== current.llm.apiKey || settings.llm.model !== current.llm.model
+        || settings.targetLang !== current.targetLang) {
         throw new LlmRequestError('AUTH', '模型配置已更改，请重新翻译。');
       }
     };
     const gap = parseModelUrl(settings.llm.baseUrl)?.hostname === 'open.bigmodel.cn' ? FREE_TIER_GAP_MS : 0;
     try {
-      return await keepWorkerAlive(() => translateBatch(request.items, settings, checkAccess));
+      return await keepWorkerAlive(() => translateBatch(items, settings, checkAccess));
     } finally {
       if (gap) notBefore = Date.now() + gap;
     }
   });
   requestChain = job.then(() => undefined, () => undefined);
   return job;
+}
+
+async function getTestSettings(): Promise<Settings> {
+  const settings = await loadSettings();
+  if (!isLlmConfigured(settings.llm)) {
+    throw new LlmRequestError('AUTH', '请填写并保存服务地址、模型和所需的 API Key。');
+  }
+  if (!hasModelConsent(settings)) {
+    throw new LlmRequestError('AUTH', '请确认翻译服务的数据用途并保存。');
+  }
+  await requireModelAccess(settings.llm.baseUrl);
+  return settings;
 }
 
 async function getAuthorizedSettings(request: TranslateBatchRequest, page: URL) {

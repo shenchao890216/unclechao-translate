@@ -90,7 +90,7 @@ async function toggleTranslation() {
   const enabling = !state.value.pageActive;
   try {
     if (!(await setPageTranslation(tabId, enabling))) {
-      error.value = '无法开始翻译，请检查设置后重试。';
+      error.value = '无法开始翻译。请在设置中确认已开启整页翻译，并使用「测试翻译」检查服务。';
       return;
     }
     state.value = await getTabTranslationState(tabId);

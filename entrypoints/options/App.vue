@@ -1,9 +1,9 @@
 <script lang="ts" setup>
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import ToggleSwitch from '@/components/ToggleSwitch.vue';
 import { refreshContentSettings, requestListModels } from '@/utils/messaging';
 import { hasModelConsent, loadSettings, normalizeBaseUrl, parseModelUrl, requiresApiKey, saveSettings } from '@/utils/settings';
-import type { Settings } from '@/utils/types';
+import { TEST_TRANSLATION_TEXT, type Settings, type TranslateBatchResponse } from '@/utils/types';
 import { hostPermission, isAllSelectionEnabled, setAllSelectionEnabled } from '@/utils/sites';
 
 interface Provider {
@@ -128,6 +128,49 @@ const dirty = computed(() => {
   if (!baseline.value) return false;
   return JSON.stringify(snapshot()) !== JSON.stringify(baseline.value);
 });
+
+const testingTranslation = ref(false);
+const testTranslation = ref('');
+const testError = ref('');
+const testHint = computed(() => {
+  if (!draftEndpoint.value) return '请填写有效的 API 地址。';
+  if (!activeDraft.value?.model.trim()) return '请填写模型名称。';
+  if (keyRequired.value && !activeDraft.value.apiKey.trim()) return '请填写 API Key。';
+  if (!agrees.value) return '请确认上方的数据用途。';
+  if (needsModelPermission.value) return '请保存更改并允许 Chrome 访问该服务。';
+  if (dirty.value) return '请先保存更改，再测试翻译。';
+  return '';
+});
+
+watch([dirty, baseline], () => {
+  testTranslation.value = '';
+  testError.value = '';
+});
+
+async function checkTranslation() {
+  if (testHint.value || testingTranslation.value) return;
+  const testedSettings = baseline.value;
+  testingTranslation.value = true;
+  testTranslation.value = '';
+  testError.value = '';
+  try {
+    const response = await browser.runtime.sendMessage({ type: 'TEST_TRANSLATION' }) as TranslateBatchResponse | undefined;
+    if (dirty.value || baseline.value !== testedSettings) return;
+    if (!response) {
+      testError.value = '扩展后台没有响应，请重试。';
+    } else if (!response.ok) {
+      testError.value = response.error.message;
+    } else if (!response.results[0]) {
+      testError.value = '模型没有返回译文，请检查所选模型后重试。';
+    } else {
+      testTranslation.value = response.results[0];
+    }
+  } catch {
+    if (!dirty.value && baseline.value === testedSettings) testError.value = '无法连接扩展后台，请重试。';
+  } finally {
+    testingTranslation.value = false;
+  }
+}
 
 async function load() {
   loading.value = true;
@@ -558,6 +601,17 @@ onUnmounted(() => {
           <p v-if="!keyRequired" class="hint">填入本机已下载的模型名称。</p>
         </div>
 
+        <div class="translation-check">
+          <button type="button" class="quiet-button" :disabled="Boolean(testHint) || testingTranslation" aria-describedby="translation-check-hint" @click="checkTranslation">
+            {{ testingTranslation ? '正在测试…' : '测试翻译' }}
+          </button>
+          <p id="translation-check-hint" class="hint">{{ testHint || '使用已保存的配置，仅发送下方示例，不读取网页。' }}</p>
+          <p class="translation-sample" lang="en">{{ TEST_TRANSLATION_TEXT }}</p>
+          <div role="status">
+            <p v-if="testTranslation" class="translation-sample">{{ testTranslation }}</p>
+          </div>
+          <p v-if="testError" class="hint save-error" role="alert">{{ testError }}</p>
+        </div>
       </section>
     </fieldset>
 
@@ -589,6 +643,20 @@ onUnmounted(() => {
   color: var(--uct-ink);
   font-family: var(--uct-font);
   line-height: 1.5;
+}
+
+.translation-check {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  margin-block-start: 16px;
+  padding-block-start: 12px;
+}
+.translation-sample {
+  margin: 0;
+  padding-inline-start: 10px;
+  border-inline-start: 2px solid var(--uct-accent);
+  overflow-wrap: anywhere;
 }
 
 .data-consent {

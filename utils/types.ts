@@ -68,6 +68,8 @@ export type TranslateBatchResponse =
   | { ok: true; results: (string | null)[] }
   | { ok: false; error: TranslateError };
 
+export const TEST_TRANSLATION_TEXT = 'A good translation keeps the meaning of the original.';
+
 /**
  * 网页播放器里的 timedtext 地址带 exp=xpe 时正文是空的。
  * 改由 background 用安卓客户端接口拿一份能解析的字幕。

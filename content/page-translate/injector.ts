@@ -54,6 +54,18 @@ const PAGE_STYLE = `
     overflow-wrap: anywhere;
     box-shadow: 0 5px 18px rgba(31, 41, 55, 0.2);
   }
+  #${PAGE_NOTICE_ID} button {
+    display: block;
+    margin-block-start: 6px;
+    padding: 4px 8px;
+    border: 1px solid currentColor;
+    border-radius: 5px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+  #${PAGE_NOTICE_ID} button:focus-visible { outline: 2px solid #7897f2; outline-offset: 2px; }
   @media (prefers-reduced-motion: no-preference) {
     :is([data-uct-target-id], [data-uct-selection]).uct-pending::before,
     #${PAGE_NOTICE_ID}[data-uct-busy]::before { animation: uct-pulse 1.2s ease-in-out infinite; }
@@ -139,6 +151,13 @@ export function removePendingPageSlot(host: Element): void {
   unmarkHost(host);
 }
 
+export function removeFailedPageSlot(block: TextBlock): void {
+  const slot = slotOf(block.host);
+  if (slot?.dataset.uctTargetId !== String(block.id) || !slot.classList.contains('uct-failed')) return;
+  slot.remove();
+  unmarkHost(block.host);
+}
+
 /** 划词已经给出译文时，撤掉整页译文，只留划词那一份 */
 export function removePageSlot(host: Element): void {
   const slot = slotOf(host);
@@ -170,19 +189,28 @@ export function hasTranslationSlot(el: Element): boolean {
 }
 
 /** 页面上给出状态。persistent 为真时不自动消失（翻译进行中） */
-export function showPageNotice(message: string, persistent = false): void {
+export function showPageNotice(message: string, busy = false, retry?: () => void): void {
   hidePageNotice();
   injectPageStyles();
   const el = document.createElement('div');
   el.id = PAGE_NOTICE_ID;
-  el.setAttribute('role', 'status');
   el.setAttribute('translate', 'no');
-  el.toggleAttribute('data-uct-busy', persistent);
-  el.textContent = message;
-  document.documentElement.append(el);
-  if (!persistent) {
-    window.setTimeout(() => el.remove(), 4500);
+  el.toggleAttribute('data-uct-busy', busy);
+  const status = document.createElement('span');
+  status.setAttribute('role', 'status');
+  status.textContent = message;
+  el.append(status);
+  if (retry) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = '重试失败段落';
+    button.addEventListener('click', (event) => {
+      if (event.isTrusted && button.isConnected) retry();
+    });
+    el.append(button);
   }
+  document.documentElement.append(el);
+  if (!busy && !retry) window.setTimeout(() => el.remove(), 4500);
 }
 
 /** 页面上能直接看到的失败说明，完整原因仍放在 title 里 */

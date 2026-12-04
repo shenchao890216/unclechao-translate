@@ -25,7 +25,7 @@ export async function scheduleTranslation(
   consentId: string,
   isCancelled: () => boolean,
   onTranslated?: (sourceText: string, translated: string) => void,
-  onFailed?: (sourceText: string) => void,
+  onFailed?: (sourceText: string, reason?: string) => void,
 ): Promise<void> {
   const batches = makeBatches(blocks);
   let index = 0;
@@ -48,7 +48,7 @@ async function translateOneBatch(
   consentId: string,
   isCancelled: () => boolean,
   onTranslated?: (sourceText: string, translated: string) => void,
-  onFailed?: (sourceText: string) => void,
+  onFailed?: (sourceText: string, reason?: string) => void,
 ): Promise<void> {
   const queued = batch.filter((block) => !block.hold);
   for (const block of batch) {
@@ -83,10 +83,11 @@ async function translateOneBatch(
         if (!block.host.isConnected || hasRenderedTranslation(block.host)) return;
         injectTranslation(block, result);
       } else {
+        const reason = '返回结果缺失或为空';
         block.state = 'failed';
-        onFailed?.(block.sourceText);
+        onFailed?.(block.sourceText, reason);
         if (!block.host.isConnected || hasRenderedTranslation(block.host)) return;
-        injectFailurePlaceholder(block, '返回结果缺失或为空');
+        injectFailurePlaceholder(block, reason);
       }
     });
   } else {
@@ -97,7 +98,7 @@ async function translateOneBatch(
         continue;
       }
       block.state = 'failed';
-      onFailed?.(block.sourceText);
+      onFailed?.(block.sourceText, response.error.message);
       if (!block.host.isConnected || hasRenderedTranslation(block.host)) continue;
       injectFailurePlaceholder(block, response.error.message);
     }
