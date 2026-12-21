@@ -60,12 +60,48 @@ export interface TranslationAuthorization {
 export interface ContentSettings {
   consentId: string;
   selectionEnabled: boolean;
+  allowBookmarks: boolean;
+  targetLang: string;
   page: Settings['page'];
 }
 
 /** results 与 items 等长对齐，null 表示该条失败（降级显示） */
 export type TranslateBatchResponse =
   | { ok: true; results: (string | null)[] }
+  | { ok: false; error: TranslateError };
+
+export interface AnalysisItem {
+  text: string;
+  explanation: string;
+}
+
+export interface WritingPattern {
+  template: string;
+  guidance: string;
+  example: string;
+  exampleMeaning: string;
+}
+
+export type SelectionAnalysis =
+  | { kind: 'word'; meaning: string; headword: string; partOfSpeech: string; usage?: string }
+  | { kind: 'phrase'; meaning: string; usage?: string }
+  | { kind: 'sentence'; meaning: string; grammar: AnalysisItem[]; vocabulary: AnalysisItem[]; writingPattern?: WritingPattern };
+
+export interface SelectionAnalysisContext {
+  text: string;
+  /** 选中文字在原句中的 UTF-16 起始下标。 */
+  start: number;
+}
+
+export interface SelectionAnalysisRequest {
+  type: 'ANALYZE_SELECTION';
+  text: string;
+  consentId: string;
+  context?: SelectionAnalysisContext;
+}
+
+export type SelectionAnalysisResponse =
+  | { ok: true; result: SelectionAnalysis }
   | { ok: false; error: TranslateError };
 
 export const TEST_TRANSLATION_TEXT = 'A good translation keeps the meaning of the original.';

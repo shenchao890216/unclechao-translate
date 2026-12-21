@@ -1,16 +1,25 @@
 import { isRenderedBlock } from '@/content/block-element';
 import { formatFailureLabel, injectPageStyles } from '@/content/page-translate/injector';
+import { SELECTION_ANALYSIS_MAX_LENGTH } from '@/utils/constants';
+import type { SelectionAnalysisContext } from '@/utils/types';
 
-/** 划词译过的原文节点。只标记选中的那一段，整页翻译收集文本时跳过 */
-const translatedSource = new WeakSet<Text>();
+/** 只有对应译文仍在原处时，原文节点才算已译。 */
+const translatedSource = new WeakMap<Text, Set<HTMLElement>>();
 const selectionSlots = new WeakMap<Text, Map<string, HTMLElement>>();
+const selectionOrigins = new WeakMap<HTMLElement, {
+  point: Range;
+  parent: Element;
+  block: Element;
+  source: Map<Text, string>;
+}>();
 const INJECTED_TEXT = '[data-uct-selection], [data-uct-target-id]';
-const EXCLUDED_TEXT = `${INJECTED_TEXT}, script, style, noscript, template`;
+const EXCLUDED_TEXT = `${INJECTED_TEXT}, script, style, noscript, template, textarea, input, select`;
 
 interface SelectionSourceSlice {
   node: Text;
   start: number;
   end: number;
+  paragraphOffset: number;
 }
 
 interface SelectionParagraph {
@@ -26,21 +35,115 @@ export interface SelectionPart {
   insertionPoint: Range;
 }
 
-export function isSelectionTranslatedText(node: Text): boolean {
-  return translatedSource.has(node);
+export interface AnalysisSelection {
+  text: string;
+  hint?: string;
+  context?: SelectionAnalysisContext;
+  postPath?: string;
 }
 
-export function hasUntranslatedSelection(range: Range): boolean {
-  for (const node of selectionNodes(range)) {
-    if (!(node instanceof Text) || translatedSource.has(node)) continue;
-    const { start, end } = sliceOffsets(node, range);
-    if (node.data.slice(start, end).trim()) return true;
+const sentenceSegmenter = new Intl.Segmenter(undefined, { granularity: 'sentence' });
+
+export function isSelectionTranslatedText(node: Text): boolean {
+  const slots = translatedSource.get(node);
+  if (!slots) return false;
+  for (const slot of slots) {
+    const origin = selectionOrigins.get(slot);
+    if (slot.isConnected && origin?.parent === slot.parentElement && origin.block.contains(node) && origin.source.get(node) === node.data) {
+      return true;
+    }
   }
   return false;
 }
 
+export function getSelectionActions(range: Range, allowTranslation: boolean) {
+  let analyze = false;
+  let translate = false;
+  for (const node of selectionNodes(range)) {
+    if (!(node instanceof Text)) continue;
+    const { start, end } = sliceOffsets(node, range);
+    const text = node.data.slice(start, end).trim();
+    if (!text) continue;
+    analyze ||= /\p{L}/u.test(text);
+    translate ||= allowTranslation && !isSelectionTranslatedText(node);
+    if (analyze && (translate || !allowTranslation)) break;
+  }
+  return { analyze, translate };
+}
+
 /** 先保存每段选中的文字和插入位置，再改动页面。连续两个换行也视为段落边界。 */
 export function captureSelectionParts(range: Range): SelectionPart[] {
+  const paragraphs = readSelectionParagraphs(range);
+  return paragraphs.flatMap((paragraph) => {
+    const { source } = paragraph;
+    const last = source.at(-1);
+    if (!last || source.every(({ node }) => isSelectionTranslatedText(node))) return [];
+    return [{
+      text: paragraph.text.trim(),
+      source,
+      insertionPoint: selectionInsertionPoint(paragraph, last, paragraphs.length > 1),
+    }];
+  });
+}
+
+export function captureAnalysisSelection(range: Range): AnalysisSelection | undefined {
+  const paragraphs = readSelectionParagraphs(range);
+  const paragraph = paragraphs[0];
+  if (!paragraph) return;
+  const text = paragraph.text.trim();
+  if (paragraphs.length > 1 || text.length > SELECTION_ANALYSIS_MAX_LENGTH || hasMultipleSentences(text)) {
+    const preview = text.slice(0, 180);
+    return {
+      text: preview.length < text.length || paragraphs.length > 1 ? `${preview}…` : preview,
+      hint: '选一个词、一个短语或一句话试试。',
+    };
+  }
+  const article = paragraph.block?.closest('article');
+  const post = article?.querySelector('a[href*="/status/"] time')?.closest('a');
+  const postPath = post instanceof HTMLAnchorElement && post.origin === location.origin ? post.pathname : undefined;
+  return { text, context: findAnalysisContext(paragraph, text), postPath };
+}
+
+function hasMultipleSentences(text: string): boolean {
+  const sentences = segmentSentences(text)[Symbol.iterator]();
+  sentences.next();
+  for (const { segment } of sentences) {
+    if (/\p{L}/u.test(segment)) return true;
+  }
+  return false;
+}
+
+function segmentSentences(text: string): Intl.Segments {
+  // 分句时跳过行内换行和常见句中缩写，匹配到的范围仍对应原文索引。
+  const normalized = text.replace(/[\r\n]/g, ' ')
+    .replace(/\b(?:Mr|Mrs|Ms|Dr|Prof)\.(?=\s+\p{Lu})/gu, (title) => `${title.slice(0, -1)} `)
+    .replace(/\b(?:e\.g|i\.e)\./gi, (abbreviation) => abbreviation.replaceAll('.', ' '));
+  return sentenceSegmenter.segment(normalized);
+}
+
+function findAnalysisContext(selection: SelectionParagraph, text: string): SelectionAnalysisContext | undefined {
+  const { block } = selection;
+  const first = selection.source[0];
+  if (!first || !block || block === document.body || block === document.documentElement) return;
+  const blockRange = document.createRange();
+  blockRange.selectNodeContents(block);
+  for (const paragraph of readSelectionParagraphs(blockRange)) {
+    const origin = paragraph.source.find(({ node }) => node === first.node);
+    if (!origin) continue;
+    const selected = first.node.data.slice(first.start, first.end);
+    const start = origin.paragraphOffset + first.start - origin.start + selected.length - selected.trimStart().length;
+    if (paragraph.text.slice(start, start + text.length) !== text) return;
+    const sentence = segmentSentences(paragraph.text).containing(start);
+    if (!sentence || start + text.length > sentence.index + sentence.segment.length) return;
+    const original = paragraph.text.slice(sentence.index, sentence.index + sentence.segment.length);
+    const trimmed = original.trim();
+    if (trimmed === text || trimmed.length > SELECTION_ANALYSIS_MAX_LENGTH) return;
+    const leadingSpace = original.length - original.trimStart().length;
+    return { text: trimmed, start: start - sentence.index - leadingSpace };
+  }
+}
+
+function readSelectionParagraphs(range: Range): SelectionParagraph[] {
   const paragraphs: SelectionParagraph[] = [];
   let paragraph: SelectionParagraph | undefined;
   let lineBreak: HTMLBRElement | undefined;
@@ -73,23 +176,13 @@ export function captureSelectionParts(range: Range): SelectionPart[] {
       paragraphs.push(paragraph);
     }
     lineBreak = undefined;
+    paragraph.source.push({ node, start, end, paragraphOffset: paragraph.text.length });
     paragraph.text += text;
-    paragraph.source.push({ node, start, end });
   }
-
-  return paragraphs.flatMap((paragraph) => {
-    const { source } = paragraph;
-    const last = source.at(-1);
-    if (!last || source.every(({ node }) => translatedSource.has(node))) return [];
-    return [{
-      text: paragraph.text.trim(),
-      source,
-      insertionPoint: selectionInsertionPoint(paragraph, last, paragraphs.length > 1),
-    }];
-  });
+  return paragraphs;
 }
 
-function enclosingBlock(node: Node): Element | null {
+export function enclosingBlock(node: Node): Element | null {
   for (let element = node.parentElement; element; element = element.parentElement) {
     if (isRenderedBlock(element)) return element;
   }
@@ -129,18 +222,10 @@ function startsParagraphBreak(lineBreak: HTMLBRElement): boolean {
   return next instanceof HTMLBRElement;
 }
 
-/** 划词成功后，把选中的原文节点标成已译。节点会被切到刚好覆盖选区 */
-export function applySelectionSourceMarks(slices: SelectionSourceSlice[]): void {
-  for (const slice of slices) {
-    const isolated = isolateSlice(slice);
-    if (isolated) translatedSource.add(isolated);
-  }
-}
-
 function* selectionNodes(range: Range): Iterable<Text | HTMLBRElement> {
   const root = range.commonAncestorContainer;
   const element = root instanceof Element ? root : root.parentElement;
-  if (element?.closest(EXCLUDED_TEXT)) return;
+  if (element?.closest(EXCLUDED_TEXT) || (element instanceof HTMLElement && element.isContentEditable)) return;
   if (root instanceof Text) {
     yield root;
     return;
@@ -150,6 +235,7 @@ function* selectionNodes(range: Range): Iterable<Text | HTMLBRElement> {
       if (!range.intersectsNode(node)) return NodeFilter.FILTER_REJECT;
       if (node instanceof Element) {
         if (node.matches(EXCLUDED_TEXT)) return NodeFilter.FILTER_REJECT;
+        if (node instanceof HTMLElement && node.isContentEditable) return NodeFilter.FILTER_REJECT;
         const style = window.getComputedStyle(node);
         if (style.display === 'none' || style.contentVisibility === 'hidden') return NodeFilter.FILTER_REJECT;
         return node instanceof HTMLBRElement ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
@@ -173,7 +259,8 @@ function sliceOffsets(node: Text, range: Range): { start: number; end: number } 
 
 function isolateSlice(slice: SelectionSourceSlice): Text | null {
   const { node } = slice;
-  if (!node.isConnected || translatedSource.has(node)) return node.isConnected ? node : null;
+  if (!node.isConnected) return null;
+  if (isSelectionTranslatedText(node)) return slice.start === 0 && slice.end === node.length ? node : null;
   if (node.parentElement?.closest('[data-uct-selection]')) return null;
   const start = Math.max(0, Math.min(slice.start, node.length));
   const end = Math.max(start, Math.min(slice.end, node.length));
@@ -212,10 +299,44 @@ export function insertSelectionPending(part: SelectionPart): HTMLElement | null 
   return slot;
 }
 
-export function fillSelectionResult(slot: HTMLElement, text: string): void {
+export function fillSelectionResult(slot: HTMLElement, text: string, slices: SelectionSourceSlice[]): void {
   slot.className = 'uct-tl';
   slot.textContent = text;
   slot.removeAttribute('title');
+
+  const parent = slot.parentElement;
+  if (!parent) return;
+  const source = new Map<Text, string>();
+  for (const slice of slices) {
+    const node = isolateSlice(slice);
+    if (!node) continue;
+    source.set(node, node.data);
+    const slots = translatedSource.get(node) ?? new Set<HTMLElement>();
+    slots.add(slot);
+    translatedSource.set(node, slots);
+  }
+  const point = document.createRange();
+  point.setStartBefore(slot);
+  point.collapse(true);
+  selectionOrigins.set(slot, { point, parent, block: enclosingBlock(slot) ?? parent, source });
+}
+
+/** 只恢复仍有相同原文节点和插入位置的划词译文。 */
+export function restoreSelectionSlot(slot: HTMLElement): boolean {
+  const origin = selectionOrigins.get(slot);
+  if (!origin) return false;
+  const { point, parent, block, source } = origin;
+  if (
+    point.startContainer === parent && parent.isConnected && block.contains(parent) && source.size > 0
+    && [...source].every(([node, text]) => block.contains(node) && node.data === text)
+  ) {
+    point.insertNode(slot);
+    point.collapse(true);
+    return true;
+  }
+  for (const node of source.keys()) translatedSource.get(node)?.delete(slot);
+  selectionOrigins.delete(slot);
+  return false;
 }
 
 export function fillSelectionError(slot: HTMLElement, message: string): void {

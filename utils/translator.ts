@@ -1,6 +1,10 @@
 import { BATCH_TIMEOUT_MS, MAX_RETRIES, RATE_LIMIT_RETRIES } from './constants';
 import { chatCompletion, isRetryable, LlmRequestError, toTranslateError } from './llm-client';
+import { createTranslationCache } from './translation-cache';
 import type { Settings, TranslateError } from './types';
+
+const cache = createTranslationCache();
+export const clearTranslationCache = cache.clear;
 
 /**
  * 翻译一批文本（≤ MAX_ITEMS_PER_BATCH 条），返回与 items 等长的结果数组。
@@ -8,6 +12,16 @@ import type { Settings, TranslateError } from './types';
  * 仅在 background 中调用。
  */
 export async function translateBatch(
+  items: string[],
+  settings: Settings,
+  checkAccess: () => Promise<void>,
+  origin?: string,
+): Promise<(string | null)[]> {
+  return cache.translate(items, settings, origin, checkAccess,
+    (missing) => translateUncached(missing, settings, checkAccess));
+}
+
+async function translateUncached(
   items: string[],
   settings: Settings,
   checkAccess: () => Promise<void>,

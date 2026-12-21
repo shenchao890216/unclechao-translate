@@ -17,7 +17,7 @@ export const DEFAULT_SETTINGS: Settings = {
 // ---------- 划词翻译阈值 ----------
 
 export const SELECTION_MIN_LENGTH = 2;
-export const SELECTION_MAX_LENGTH = 5000;
+export const SELECTION_ANALYSIS_MAX_LENGTH = 1000;
 /** 清理路径（selectionchange）防抖 */
 export const SELECTION_HIDE_DEBOUNCE_MS = 150;
 /** 页面滚动超过该距离即隐藏浮层 */
@@ -96,7 +96,8 @@ export const MAX_ITEMS_PER_BATCH = 20;
 export const MAX_CHARS_PER_BATCH = 3000;
 /** 每轮调度的第一批只发这么多条，让视口顶部先出译文 */
 export const FIRST_BATCH_ITEMS = 5;
-export const MAX_CONCURRENCY = 1;
+/** 页面翻译允许两批同时请求，首屏批次仍按阅读顺序优先排队。 */
+export const MAX_CONCURRENCY = 2;
 export const BATCH_TIMEOUT_MS = 60_000;
 export const MAX_RETRIES = 2;
 /** 限流时多等几轮，避免 500ms 后立刻重试把免费额度打满 */

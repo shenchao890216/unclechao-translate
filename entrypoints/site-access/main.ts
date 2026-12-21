@@ -25,7 +25,7 @@ if (!site || !Number.isSafeInteger(tabId) || tabId < 0) {
     let enabled = false;
     try {
       if (!(await browser.permissions.request({ origins: [pattern] }))) {
-        status.textContent = '未授权，划词翻译保持关闭。';
+        status.textContent = '未授权，划词保持关闭。';
         return;
       }
       await setSelectionSite(pattern, true);
@@ -39,14 +39,14 @@ if (!site || !Number.isSafeInteger(tabId) || tabId < 0) {
         ).catch(() => false);
         if (!existing) {
           await injectContentScript(tabId).catch(() => {
-            status.textContent = '已启用划词翻译。请刷新原网页。';
+            status.textContent = '已启用划词。请刷新原网页。';
           });
         }
       }
       await refreshContentSettings();
-      status.textContent ||= '已在此网站启用划词翻译。';
+      status.textContent ||= '已在此网站启用划词。';
     } catch {
-      status.textContent = enabled ? '已启用划词翻译。请刷新原网页。' : '授权未完成，请重试。';
+      status.textContent = enabled ? '已启用划词。请刷新原网页。' : '授权未完成，请重试。';
     } finally {
       enable.disabled = enabled;
     }

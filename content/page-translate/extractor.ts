@@ -11,9 +11,6 @@ import { isRenderedBlock } from '@/content/block-element';
 import { isSelectionTranslatedText } from '@/content/selection/inline';
 import { hasTranslationSlot } from './injector';
 
-/** 超过该长度的块直接截断（防超出模型上下文） */
-const HARD_MAX_LENGTH = BLOCK_MAX_LENGTH * 3;
-
 /**
  * 文本块提取：块级递归下降 + 叶子内 TreeWalker。
  * - 容器块（含块级子元素）：聚合"直接文本"为一个块，再逐个下探子块
@@ -21,7 +18,7 @@ const HARD_MAX_LENGTH = BLOCK_MAX_LENGTH * 3;
  * 行内 <code> 不剪枝（剪掉会造成句子空洞），靠 prompt 规则保护；
  * 仅当其被 CSS 渲染为块级时才剪枝（<pre><code> 场景由 PRE 剪枝覆盖）。
  */
-export function extractBlocks(root: Element, startId: number): TextBlock[] {
+export function extractBlocks(root: Element, startId: number, skipChinese: boolean): TextBlock[] {
   const blocks: TextBlock[] = [];
   let nextId = startId;
 
@@ -35,6 +32,16 @@ export function extractBlocks(root: Element, startId: number): TextBlock[] {
   };
 
   const visitBlockElement = (el: Element): void => {
+    // Some reading surfaces (X is a notable example) wrap one paragraph in
+    // several block-level DIVs even though those DIVs are only text-flow
+    // wrappers. Treat a `dir="auto"` wrapper without semantic block
+    // descendants as one source block. This keeps an inline link from
+    // turning the paragraph into several independent model requests while
+    // preserving real paragraphs, headings, and list items.
+    if (isTextFlowContainer(el) || isNestedInlineBlockContainer(el)) {
+      pushIfQualified(el, collectLeafText(el));
+      return;
+    }
     const childBlocks = Array.from(el.children).filter(
       (child) => !shouldPrune(child) && isBlockElement(child),
     );
@@ -48,7 +55,7 @@ export function extractBlocks(root: Element, startId: number): TextBlock[] {
 
   const pushIfQualified = (host: Element, text: string): void => {
     if (!(host instanceof HTMLElement)) return;
-    const clean = text.replace(/\s+/g, ' ').trim().slice(0, HARD_MAX_LENGTH);
+    const clean = text.replace(/\s+/g, ' ').trim();
     if (!qualifies(clean)) return;
     blocks.push({
       id: nextId++,
@@ -61,13 +68,58 @@ export function extractBlocks(root: Element, startId: number): TextBlock[] {
   visit(root);
   return blocks;
 
-  /** 长度达标、含字母、像正文、非中文为主 */
+  /** 翻成其他语言时，中文也应参与翻译。 */
   function qualifies(text: string): boolean {
     if (text.length < BLOCK_MIN_LENGTH) return false;
     if (!/[\p{L}]/u.test(text)) return false;
     if (isChromeText(text)) return false;
-    return cjkRatio(text) <= CJK_RATIO_THRESHOLD;
+    return !skipChinese || cjkRatio(text) <= CJK_RATIO_THRESHOLD || /[\u3040-\u30ff]/u.test(text);
   }
+}
+
+/**
+ * X long-form paragraphs use Draft `data-offset-key` blocks and wrap linked
+ * phrases in child DIVs. Those child DIVs are inline content inside one
+ * paragraph, so keeping the outer block intact prevents orphaned translations.
+ */
+function isNestedInlineBlockContainer(el: Element): boolean {
+  if (!(el instanceof HTMLElement) || el.tagName !== 'DIV') return false;
+  if (!el.matches('.public-DraftStyleDefault-block[data-offset-key]')) return false;
+  if (el.matches('p,h1,h2,h3,h4,h5,h6,li,blockquote,dt,dd,figcaption,caption')) return false;
+  if (el.querySelector('p,h1,h2,h3,h4,h5,h6,li,blockquote,dt,dd,figcaption,caption')) return false;
+  // X styles these nested link wrappers as `display:inline`, so computed
+  // block layout is not a reliable paragraph-boundary signal here. The stable
+  // Draft block marker is enough to keep the whole paragraph together.
+  return Array.from(el.children).some((child) => child.tagName === 'DIV' || child.tagName === 'A');
+}
+
+/**
+ * Generic reading surfaces may use `dir="auto"` wrappers for one text-flow
+ * block. Keep the special case narrow so semantic headings and lists remain
+ * independent paragraphs.
+ */
+function isTextFlowContainer(el: Element): boolean {
+  if (el.getAttribute('dir')?.toLowerCase() !== 'auto') return false;
+  if (el.tagName !== 'DIV' || el.matches('body,main,article,section,header,footer,nav')) return false;
+  if (el.matches('p,h1,h2,h3,h4,h5,h6,li,blockquote,dt,dd,figcaption,caption')) return false;
+  if (el.querySelector('p,h1,h2,h3,h4,h5,h6,li,blockquote,dt,dd,figcaption,caption')) return false;
+  const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+  if (text.length < BLOCK_MIN_LENGTH || !/[\p{L}]/u.test(text)) return false;
+  // A very large generic wrapper is more likely to contain several separate
+  // paragraphs. Let recursive descent find those boundaries instead of
+  // collapsing the whole article into one request.
+  if (text.length > BLOCK_MAX_LENGTH * 3) return false;
+  const children = Array.from(el.children);
+  // Only collapse generic wrapper children that are themselves laid out as
+  // blocks. A normal DIV containing inline spans already stays one block.
+  if (!children.some(isRenderedBlock) || !children.every((child) => child.tagName === 'DIV' || child.tagName === 'SPAN')) {
+    return false;
+  }
+  // Do not inspect punctuation here. A linked phrase can legitimately end in
+  // a period or a decimal number, and that punctuation is still inside the
+  // same paragraph. The absence of semantic block descendants is the safer
+  // boundary signal.
+  return true;
 }
 
 /** 划词已经译过的原文不再送进整页翻译 */

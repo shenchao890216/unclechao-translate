@@ -1,6 +1,7 @@
 <script lang="ts" setup>
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import ToggleSwitch from '@/components/ToggleSwitch.vue';
+import { getConfigurationReadiness } from '@/utils/configuration';
 import { refreshContentSettings, requestListModels } from '@/utils/messaging';
 import { hasModelConsent, loadSettings, normalizeBaseUrl, parseModelUrl, requiresApiKey, saveSettings } from '@/utils/settings';
 import { TEST_TRANSLATION_TEXT, type Settings, type TranslateBatchResponse } from '@/utils/types';
@@ -96,7 +97,10 @@ const fetchingModels = ref(false);
 const fetchedModels = reactive<Record<string, string[]>>({});
 const revealKey = ref(false);
 const addressInput = ref<HTMLInputElement>();
+const keyInput = ref<HTMLInputElement>();
+const consentInput = ref<HTMLInputElement>();
 const modelInput = ref<HTMLInputElement>();
+const testCompleted = ref(false);
 
 const selectedProvider = computed(() => providers.find((provider) => provider.id === providerId.value));
 const activeDraft = computed(() => drafts[providerId.value]);
@@ -132,6 +136,66 @@ const dirty = computed(() => {
 const testingTranslation = ref(false);
 const testTranslation = ref('');
 const testError = ref('');
+
+const readiness = computed<ReturnType<typeof getConfigurationReadiness>>(() => getConfigurationReadiness({
+  llm: {
+    baseUrl: activeDraft.value?.baseUrl ?? '',
+    apiKey: activeDraft.value?.apiKey ?? '',
+    model: activeDraft.value?.model ?? '',
+  },
+  hasConsent: agrees.value,
+  hasPermission: modelAllowed.value,
+}));
+
+const serviceReady = computed(() => readiness.value.steps[0]?.complete ?? false);
+const keyReady = computed(() => readiness.value.steps[1]?.complete ?? false);
+const modelReady = computed(() => (readiness.value.steps[2]?.complete ?? false) && keyReady.value);
+const consentReady = computed(() => readiness.value.steps[3]?.complete ?? false);
+const permissionReady = computed(() => readiness.value.steps[4]?.complete ?? false);
+const savedReady = computed(() => Boolean(baseline.value && !dirty.value && !needsModelPermission.value));
+const setupChecks = computed(() => [
+  {
+    label: '连接服务',
+    detail: serviceReady.value ? draftEndpoint.value : readiness.value.steps[0]?.hint ?? '',
+    done: serviceReady.value,
+  },
+  {
+    label: '填写 API Key',
+    detail: readiness.value.steps[1]?.hint ?? '',
+    done: keyReady.value,
+  },
+  {
+    label: '选择模型',
+    detail: readiness.value.steps[2]?.hint ?? '',
+    done: readiness.value.steps[2]?.complete ?? false,
+  },
+  {
+    label: '确认数据用途',
+    detail: readiness.value.steps[3]?.hint ?? '',
+    done: consentReady.value,
+  },
+  {
+    label: '保存并授权',
+    detail: savedReady.value ? '配置已生效' : permissionReady.value ? '有未保存的更改' : readiness.value.steps[4]?.hint ?? '',
+    done: savedReady.value,
+  },
+]);
+const setupProgress = computed(() => setupChecks.value.filter((check) => check.done).length);
+const setupComplete = computed(() => setupProgress.value === setupChecks.value.length);
+const setupActionLabel = computed(() => {
+  if (!serviceReady.value) return '填写服务地址';
+  if (!modelReady.value) return keyRequired.value && !activeDraft.value?.apiKey.trim() ? '填写 API Key' : '选择模型';
+  if (!consentReady.value) return '确认数据用途';
+  if (!savedReady.value) return '保存并测试';
+  if (testingTranslation.value) return '正在测试…';
+  return testCompleted.value ? '再次测试' : '测试翻译';
+});
+const setupActionHint = computed(() => {
+  if (setupComplete.value && testCompleted.value) return '测试通过。现在可以在网页弹窗里开始翻译。';
+  if (setupComplete.value) return '配置已就绪。用内置短句确认当前服务能正常返回译文。';
+  return `完成 ${setupProgress.value}/${setupChecks.value.length} 项后即可开始翻译。`;
+});
+
 const testHint = computed(() => {
   if (!draftEndpoint.value) return '请填写有效的 API 地址。';
   if (!activeDraft.value?.model.trim()) return '请填写模型名称。';
@@ -145,6 +209,7 @@ const testHint = computed(() => {
 watch([dirty, baseline], () => {
   testTranslation.value = '';
   testError.value = '';
+  testCompleted.value = false;
 });
 
 async function checkTranslation() {
@@ -164,6 +229,7 @@ async function checkTranslation() {
       testError.value = '模型没有返回译文，请检查所选模型后重试。';
     } else {
       testTranslation.value = response.results[0];
+      testCompleted.value = true;
     }
   } catch {
     if (!dirty.value && baseline.value === testedSettings) testError.value = '无法连接扩展后台，请重试。';
@@ -225,15 +291,49 @@ function snapshot(): Snapshot {
   };
 }
 
-function chooseProvider(event: Event) {
+function setProvider(id: string) {
   const previousEndpoint = draftEndpoint.value;
-  providerId.value = (event.target as HTMLSelectElement).value;
+  providerId.value = id;
   if (draftEndpoint.value !== previousEndpoint) {
     agreedEndpoint.value = '';
     modelAllowed.value = false;
   }
   revealKey.value = false;
   clearErrors();
+}
+
+function chooseProvider(event: Event) {
+  setProvider((event.target as HTMLSelectElement).value);
+}
+
+function focusSetupField() {
+  if (!serviceReady.value) {
+    if (providerId.value === 'custom') addressInput.value?.focus();
+    else document.querySelector<HTMLSelectElement>('#provider')?.focus();
+    return;
+  }
+  if (!modelReady.value) {
+    if (keyRequired.value && !activeDraft.value?.apiKey.trim()) keyInput.value?.focus();
+    else document.querySelector<HTMLSelectElement>('#model')?.focus();
+    return;
+  }
+  if (!consentReady.value) {
+    consentInput.value?.focus();
+    return;
+  }
+}
+
+async function runSetupAction() {
+  if (saving.value || fetchingModels.value || changingSelectionScope.value || testingTranslation.value) return;
+  if (!serviceReady.value || !modelReady.value || !consentReady.value) {
+    focusSetupField();
+    return;
+  }
+  if (!savedReady.value) {
+    const didSave = await save();
+    if (!didSave) return;
+  }
+  await checkTranslation();
 }
 
 async function chooseModel(event: Event) {
@@ -328,11 +428,11 @@ async function changeSelectionScope() {
   }
 }
 
-async function save() {
-  if (changingSelectionScope.value) return;
+async function save(): Promise<boolean> {
+  if (changingSelectionScope.value) return false;
   const previous = baseline.value;
   const draft = activeDraft.value;
-  if (!previous || !draft || (!dirty.value && !needsModelPermission.value) || saving.value) return;
+  if (!previous || !draft || (!dirty.value && !needsModelPermission.value) || saving.value) return false;
   const next = snapshot();
 
   const customAddressChanged = next.customBaseUrl !== previous.customBaseUrl;
@@ -348,7 +448,7 @@ async function save() {
       saveError.value = '自定义服务的 API 地址格式不正确，请切换到自定义服务查看。';
     }
     addressInput.value?.focus();
-    return;
+    return false;
   }
 
   const keys: Record<string, string> = {};
@@ -362,7 +462,7 @@ async function save() {
   }
   const credentials = next.credentials[next.providerId];
   const previousCredentials = previous.credentials[previous.providerId];
-  if (!credentials || !previousCredentials) return;
+  if (!credentials || !previousCredentials) return false;
 
   const providerChanged = next.providerId !== previous.providerId;
   const activeChanged = providerChanged
@@ -392,7 +492,7 @@ async function save() {
     if (next.consentEndpoint && draftUrl.value) {
       if (!(await requestModelPermission(draftUrl.value))) {
         saveError.value = '未授权访问此模型服务，本次更改尚未保存。';
-        return;
+        return false;
       }
       modelAllowed.value = true;
     }
@@ -411,9 +511,12 @@ async function save() {
     form.targetLang = next.targetLang;
     baseline.value = next;
     saved.value = true;
+    testCompleted.value = false;
     revealKey.value = false;
+    return true;
   } catch {
     saveError.value = '保存失败，请重试。';
+    return false;
   } finally {
     saving.value = false;
   }
@@ -461,6 +564,31 @@ onUnmounted(() => {
     </main>
 
     <fieldset v-else-if="activeDraft" class="body fields" :disabled="saving || fetchingModels || changingSelectionScope">
+      <section class="setup-card" aria-labelledby="setup-title">
+        <div class="setup-card-heading">
+          <div>
+            <p class="eyebrow">{{ setupComplete ? '配置状态' : '首次使用' }}</p>
+            <h2 id="setup-title">把翻译服务接好</h2>
+            <p class="setup-summary">{{ setupActionHint }}</p>
+          </div>
+          <strong class="setup-count" :class="{ complete: setupComplete }">{{ setupProgress }}/{{ setupChecks.length }}</strong>
+        </div>
+        <ol class="setup-checks">
+          <li v-for="(check, index) in setupChecks" :key="check.label" :class="{ complete: check.done, current: !check.done && (index === 0 || setupChecks[index - 1]?.done) }">
+            <span class="check-mark" aria-hidden="true">{{ check.done ? '✓' : index + 1 }}</span>
+            <span class="check-copy">
+              <strong>{{ check.label }}</strong>
+              <small>{{ check.detail }}</small>
+            </span>
+          </li>
+        </ol>
+        <div class="setup-action-row">
+          <button type="button" class="setup-action" :disabled="saving || fetchingModels || changingSelectionScope || testingTranslation" @click="runSetupAction">
+            {{ setupActionLabel }} <span aria-hidden="true">→</span>
+          </button>
+          <span class="setup-action-note">{{ setupComplete ? '不会读取当前网页' : '下一步会自动定位到需要填写的位置' }}</span>
+        </div>
+      </section>
       <section class="card" aria-labelledby="reading-title">
         <h2 id="reading-title">阅读偏好</h2>
         <div class="field">
@@ -472,14 +600,14 @@ onUnmounted(() => {
             placeholder="中文"
             aria-describedby="language-hint"
           />
-          <p id="language-hint" class="hint">可填写任意语言，例如 中文 或 English。</p>
+          <p id="language-hint" class="hint">可填写任意语言，例如中文或 English。修改后需重新开启整页翻译。</p>
         </div>
         <div class="toggles">
-          <ToggleSwitch v-model="form.selectionEnabled" label="划词翻译（全局）" description="开启后，可在已授权的网站选中文字进行翻译。" />
+          <ToggleSwitch v-model="form.selectionEnabled" label="划词（全局）" description="在已授权的网站选中文字可翻译、解析或收藏。收藏的文字、原句和来源仅存本机。" />
           <div class="selection-scope" role="group" aria-labelledby="selection-scope-title">
             <div>
               <h3 id="selection-scope-title">划词适用网站：{{ allSelection ? '所有网站' : '仅单独启用的网站' }}</h3>
-              <p id="selection-scope-hint" class="hint">所有网站模式只需授权一次。仅选中文字不会发送数据，点击翻译才会发送待译文字。</p>
+              <p id="selection-scope-hint" class="hint">所有网站模式只需授权一次。点击「翻译」或「解析」时才会发送选中的文字。</p>
             </div>
             <button type="button" class="quiet-button" aria-describedby="selection-scope-hint" @click="changeSelectionScope">
               {{ changingSelectionScope ? '处理中…' : allSelection ? '切回逐站启用' : '在所有网站启用' }}
@@ -492,6 +620,20 @@ onUnmounted(() => {
 
       <section class="card" aria-labelledby="service-title">
         <h2 id="service-title">翻译服务</h2>
+        <div class="provider-grid" role="group" aria-label="常用服务商">
+          <button
+            v-for="provider in providers"
+            :key="provider.id"
+            type="button"
+            class="provider-chip"
+            :class="{ active: provider.id === providerId }"
+            :aria-pressed="provider.id === providerId"
+            @click="setProvider(provider.id)"
+          >
+            <strong>{{ provider.name }}</strong>
+            <small>{{ provider.models[0]?.id || (provider.id === 'ollama' ? '本机模型' : '兼容 API') }}</small>
+          </button>
+        </div>
         <div class="field">
           <label for="provider">服务商</label>
           <select id="provider" :value="providerId" @change="chooseProvider">
@@ -526,6 +668,7 @@ onUnmounted(() => {
           <div class="key-field">
             <input
               id="api-key"
+              ref="keyInput"
               v-model="activeDraft.apiKey"
               class="endpoint"
               :type="revealKey ? 'text' : 'password'"
@@ -550,16 +693,17 @@ onUnmounted(() => {
           <h3 id="privacy-title">数据授权</h3>
           <p v-if="draftEndpoint" id="consent-endpoint" class="hint">接收地址：<strong class="endpoint">{{ draftEndpoint }}</strong></p>
           <p v-else class="hint">填写有效的 API 地址后才能授权。</p>
-          <p id="data-sent" class="hint">翻译时会发送待译文字。整页翻译期间，新加载的正文也可能发送。<template v-if="keyRequired">API Key 用于鉴权。</template></p>
+          <p id="data-sent" class="hint">翻译或解析会发送选中或输入的文字。点击「结合原句」会附带所在句子。整页翻译期间，新加载的正文也可能发送。生词本补译仅发送该条选中文字。<template v-if="keyRequired">API Key 用于鉴权。</template></p>
           <p id="model-list-data" class="hint">获取模型列表不会发送网页文字。<template v-if="keyRequired">服务商按其政策处理数据，费用由服务商决定。</template></p>
           <label class="consent-check">
             <input
+              ref="consentInput"
               v-model="agrees"
               type="checkbox"
               :disabled="!draftEndpoint"
               aria-describedby="consent-endpoint data-sent model-list-data"
             />
-            <span>{{ keyRequired ? '我同意向所选服务发送待译文字和所需的 API Key' : '我同意向所选服务发送待译文字' }}</span>
+            <span>{{ keyRequired ? '我同意向所选服务发送翻译或解析所需的文字和 API Key' : '我同意向所选服务发送翻译或解析所需的文字' }}</span>
           </label>
           <a :href="privacyUrl" target="_blank" rel="noopener">查看隐私政策</a>
         </div>
@@ -625,7 +769,12 @@ onUnmounted(() => {
           <span v-else-if="needsModelPermission">保存以授权访问翻译服务</span>
           <span v-else>无未保存的更改</span>
         </div>
-        <button type="submit" class="save" :disabled="saving || fetchingModels || changingSelectionScope || (!dirty && !needsModelPermission)">保存更改</button>
+        <div class="footer-actions">
+          <button v-if="dirty" type="button" class="quiet-button discard" :disabled="saving || fetchingModels || changingSelectionScope" @click="load">
+            放弃更改
+          </button>
+          <button type="submit" class="save" :disabled="saving || fetchingModels || changingSelectionScope || (!dirty && !needsModelPermission)">保存更改</button>
+        </div>
       </div>
     </footer>
   </form>
@@ -743,6 +892,208 @@ h1 {
   border: 1px solid var(--uct-line);
   border-radius: 16px;
   background: var(--uct-surface);
+}
+
+.setup-card {
+  padding: 20px 21px 18px;
+  border: 1px solid #cbd8ff;
+  border-radius: 16px;
+  background:
+    radial-gradient(circle at 100% 0, #edf2ff 0, #edf2ff 23%, transparent 52%),
+    var(--uct-surface);
+}
+
+.setup-card-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.eyebrow {
+  margin: 0 0 4px;
+  color: var(--uct-accent);
+  font-size: 11px;
+  font-weight: 750;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+
+.setup-card h2 {
+  margin: 0;
+  font-size: 18px;
+}
+
+.setup-summary {
+  margin: 4px 0 0;
+  color: var(--uct-muted);
+  font-size: 12px;
+}
+
+.setup-count {
+  display: grid;
+  min-width: 47px;
+  min-height: 34px;
+  place-items: center;
+  border: 1px solid #b9c9fa;
+  border-radius: 999px;
+  color: var(--uct-accent);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  background: #fff;
+}
+
+.setup-count.complete {
+  border-color: #b8ddc9;
+  color: #23734b;
+  background: #f0faf4;
+}
+
+.setup-checks {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  margin: 18px 0 16px;
+  padding: 0;
+  list-style: none;
+}
+
+.setup-checks li {
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 9px 8px;
+  border: 1px solid var(--uct-line);
+  border-radius: 10px;
+  background: #fff;
+}
+
+.setup-checks li.current {
+  border-color: #aebff7;
+  box-shadow: 0 0 0 2px #edf2ff;
+}
+
+.check-mark {
+  flex: none;
+  display: grid;
+  width: 19px;
+  height: 19px;
+  place-items: center;
+  border-radius: 50%;
+  background: #edf0f5;
+  color: var(--uct-muted);
+  font-size: 11px;
+  font-weight: 750;
+}
+
+.setup-checks li.complete .check-mark {
+  background: #e5f5ec;
+  color: #23734b;
+}
+
+.check-copy {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.check-copy strong,
+.check-copy small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.check-copy strong {
+  font-size: 12px;
+}
+
+.check-copy small {
+  color: var(--uct-muted);
+  font-size: 11px;
+}
+
+.setup-action-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+
+.setup-action {
+  min-height: 38px;
+  padding: 7px 14px;
+  border: 0;
+  border-radius: 9px;
+  background: var(--uct-accent);
+  color: #fff;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.setup-action:hover:not(:disabled) {
+  background: var(--uct-accent-hover);
+}
+
+.setup-action:disabled {
+  opacity: .6;
+  cursor: default;
+}
+
+.setup-action-note {
+  color: var(--uct-muted);
+  font-size: 12px;
+}
+
+.provider-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: -2px 0 18px;
+}
+
+.provider-chip {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+  padding: 9px 10px;
+  border: 1px solid var(--uct-line);
+  border-radius: 10px;
+  background: var(--uct-bg);
+  color: var(--uct-ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.provider-chip:hover {
+  border-color: #b5c5f5;
+  background: var(--uct-accent-soft);
+}
+
+.provider-chip.active {
+  border-color: var(--uct-accent);
+  box-shadow: 0 0 0 2px #edf2ff;
+  background: #fff;
+}
+
+.provider-chip strong,
+.provider-chip small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.provider-chip strong {
+  font-size: 12px;
+}
+
+.provider-chip small {
+  color: var(--uct-muted);
+  font-family: var(--uct-mono);
+  font-size: 10px;
 }
 
 h2 {
@@ -941,6 +1292,12 @@ h2 {
   color: var(--uct-error);
 }
 
+.footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .save {
   flex: none;
   min-width: 96px;
@@ -1001,12 +1358,38 @@ h2 {
     border-radius: 12px;
   }
 
+  .setup-card {
+    padding: 16px 15px;
+    border-radius: 12px;
+  }
+
+  .setup-checks {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    margin-top: 14px;
+  }
+
+  .setup-checks li:last-child {
+    grid-column: 1 / -1;
+  }
+
+  .provider-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   h2 {
     margin-bottom: 13px;
   }
 
   .footer-inner {
     min-height: 60px;
+  }
+
+  .footer-inner {
+    align-items: flex-start;
+  }
+
+  .footer-actions {
+    flex: none;
   }
 }
 </style>

@@ -160,9 +160,7 @@ export function removeFailedPageSlot(block: TextBlock): void {
 
 /** 划词已经给出译文时，撤掉整页译文，只留划词那一份 */
 export function removePageSlot(host: Element): void {
-  const slot = slotOf(host);
-  if (!slot) return;
-  slot.remove();
+  slotOf(host)?.remove();
   unmarkHost(host);
 }
 
