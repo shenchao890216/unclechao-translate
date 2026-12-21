@@ -7,19 +7,15 @@ import type {
   FetchYouTubeCaptionsResponse,
   ListModelsRequest,
   ListModelsResponse,
+  SelectionAnalysisContext,
+  SelectionAnalysisRequest,
+  SelectionAnalysisResponse,
   TabTranslationState,
   TranslateBatchRequest,
   TranslateBatchResponse,
   TranslateError,
   TranslateKind,
 } from './types';
-
-/**
- * 同一时间只允许一条翻译消息在途。
- * 视口和滚动会并行发起多批，后台若排队再回复，Chrome 会先关掉还在等的通道，
- * 整批目录项就都显示 “message channel closed”。
- */
-let translateTail: Promise<unknown> = Promise.resolve();
 
 /** content script → background：请求翻译一批文本，结果顺序与输入一致 */
 export function requestTranslateBatch(
@@ -28,12 +24,25 @@ export function requestTranslateBatch(
   authorization?: TranslationAuthorization,
   isCancelled?: () => boolean,
 ): Promise<TranslateBatchResponse> {
-  const run = translateTail.then(() => sendTranslateBatch(items, kind, authorization, isCancelled));
-  translateTail = run.then(
-    () => undefined,
-    () => undefined,
-  );
-  return run;
+  // 后台拥有带优先级和提供商限流的请求池。这里不再把页面、滚动和
+  // 划词请求串成一条长链，否则后面的可见段落会无条件等待前面的整页批次。
+  return sendTranslateBatch(items, kind, authorization, isCancelled);
+}
+
+export async function requestSelectionAnalysis(
+  text: string,
+  consentId: string,
+  context?: SelectionAnalysisContext,
+): Promise<SelectionAnalysisResponse> {
+  const request: SelectionAnalysisRequest = { type: 'ANALYZE_SELECTION', text, consentId };
+  if (context) request.context = context;
+  try {
+    const response = await browser.runtime.sendMessage(request) as SelectionAnalysisResponse | undefined;
+    if (response) return response;
+  } catch {
+    // 由解析卡片提供手动重试，避免消息通道关闭后重复提交原文。
+  }
+  return { ok: false, error: { code: 'UNKNOWN', message: '解析服务未响应，请重试。' } };
 }
 
 /** 网页字幕地址是空的，改由 background 下载可用正文 */

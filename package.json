@@ -2,13 +2,14 @@
   "name": "unclechao-translate",
   "description": "基于 LLM 的划词翻译与整页双语翻译",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "scripts": {
     "dev": "wxt",
     "build": "wxt build",
     "zip": "wxt zip",
     "compile": "vue-tsc --noEmit",
+    "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "postinstall": "wxt prepare"
   },
   "dependencies": {

@@ -1,12 +1,16 @@
 import type { ContentScriptContext } from '#imports';
-import { OBSERVER_DEBOUNCE_MS } from '@/utils/constants';
+import { OBSERVER_DEBOUNCE_MS, TARGET_CLASS, TARGET_ID_ATTR } from '@/utils/constants';
 
 export interface PageObserverHooks {
   /** 整页翻译是否处于开启状态 */
   isActive: () => boolean;
   /** 增量翻译新增子树 */
   onAddedNodes: (nodes: Element[]) => void;
-  /** 路由切换 / 大面积 DOM 替换：清空状态全量重提取 */
+  hasSelections: () => boolean;
+  onRemovedSelection: (slot: HTMLElement) => void;
+  /** 译文被移除或标签页重新可见时，检查能否补回译文 */
+  onTranslationCheck: () => void;
+  /** 路径或查询串变化时重新提取 */
   onRouteSwitch: () => void;
 }
 
@@ -20,25 +24,56 @@ export interface PageObserverHooks {
 export function initPageObserver(ctx: ContentScriptContext, hooks: PageObserverHooks): void {
   let timer: number | undefined;
   const pending = new Set<Element>();
+  const removedSelections = new Set<HTMLElement>();
+  let checkTranslations = false;
 
-  const observer = new MutationObserver((mutations) => {
-    if (!hooks.isActive()) return;
-    let added = 0;
-    for (const mutation of mutations) {
-      for (const node of mutation.addedNodes) {
-        if (!(node instanceof HTMLElement)) continue;
-        if (isOwnNode(node)) continue;
-        added++;
-        pending.add(node);
-      }
-    }
-    if (added === 0) return;
+  const schedule = (): void => {
     window.clearTimeout(timer);
     timer = window.setTimeout(() => {
+      for (const slot of removedSelections) hooks.onRemovedSelection(slot);
+      removedSelections.clear();
       const nodes = topLevelNodes(pending);
       pending.clear();
       if (nodes.length > 0) hooks.onAddedNodes(nodes);
+      if (checkTranslations && document.visibilityState === 'visible') hooks.onTranslationCheck();
+      checkTranslations = false;
     }, OBSERVER_DEBOUNCE_MS);
+  };
+
+  const observer = new MutationObserver((mutations) => {
+    const active = hooks.isActive();
+    const hasSelections = hooks.hasSelections();
+    if (!active && !hasSelections) return;
+    let changed = false;
+    for (const mutation of mutations) {
+      if (active) {
+        for (const node of mutation.addedNodes) {
+          if (!(node instanceof HTMLElement) || isOwnNode(node)) continue;
+          changed = true;
+          pending.add(node);
+        }
+      }
+      for (const node of mutation.removedNodes) {
+        if (!(node instanceof HTMLElement)) continue;
+        if (active && node.matches(`[${TARGET_ID_ATTR}].${TARGET_CLASS}`)) checkTranslations = changed = true;
+        if (!hasSelections) continue;
+        if (node.matches('[data-uct-selection]')) {
+          removedSelections.add(node);
+          changed = true;
+        }
+        for (const slot of node.querySelectorAll<HTMLElement>('[data-uct-selection]')) {
+          removedSelections.add(slot);
+          changed = true;
+        }
+      }
+    }
+    if (changed) schedule();
+  });
+
+  ctx.addEventListener(document, 'visibilitychange', () => {
+    if (!hooks.isActive() || document.visibilityState !== 'visible') return;
+    checkTranslations = true;
+    schedule();
   });
 
   observer.observe(document.body, { childList: true, subtree: true });

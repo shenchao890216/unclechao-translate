@@ -1,68 +1,137 @@
 import type { ContentScriptContext } from '#imports';
-import type { SelectionTarget } from './detector';
+import type { SelectionAnalysisContext, SelectionAnalysisResponse } from '@/utils/types';
+import { ANALYSIS_CARD_STYLES, createAnalysisCard } from './analysis-card';
+import { createBookmark, type SaveWord } from './bookmark';
+import type { SelectionPoint, SelectionTarget } from './detector';
+import { captureAnalysisSelection, getSelectionActions } from './inline';
 
-export interface SelectionTranslateButton {
+type OverlayAnchor = SelectionTarget | { point: SelectionPoint };
+
+interface SelectionPopup {
   show(target: SelectionTarget): void;
+  followClick(point: SelectionPoint): void;
   hide(): void;
-  isVisible(): boolean;
+  closeAnalysis(): void;
+  selectionCleared(): void;
   containsTarget(event: Event): boolean;
 }
 
-/**
- * 划词后的翻译按钮。只负责出现和点击，译文写回页面，不在浮层里展示结果。
- */
-export async function createSelectionTranslateButton(
+interface SelectionPopupHooks {
+  canSave(): boolean;
+  onSave: SaveWord;
+  onTranslate(target: SelectionTarget): void;
+  onAnalyze(text: string, context?: SelectionAnalysisContext): Promise<SelectionAnalysisResponse>;
+}
+
+export async function createSelectionPopup(
   ctx: ContentScriptContext,
-  onTranslate: (target: SelectionTarget) => void,
-): Promise<SelectionTranslateButton> {
-  const ui = await createShadowRootUi<SelectionTranslateButton>(ctx, {
+  hooks: SelectionPopupHooks,
+): Promise<SelectionPopup> {
+  const ui = await createShadowRootUi<SelectionPopup & { reposition(): void }>(ctx, {
     name: 'uct-selection-popup',
     position: 'overlay',
     anchor: 'body',
-    css: BUTTON_STYLES,
+    css: TOOLBAR_STYLES + ANALYSIS_CARD_STYLES,
     isolateEvents: ['mousedown', 'mouseup', 'click'],
     onMount(container) {
-      let current: SelectionTarget | null = null;
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'uct-translate';
-      button.hidden = true;
-      button.setAttribute('translate', 'no');
+      let current: SelectionTarget | undefined;
+      let clickAnchor: { point: SelectionPoint } | undefined;
+      let analysisAnchor: OverlayAnchor | undefined;
+      const toolbar = document.createElement('div');
+      toolbar.className = 'uct-selection-toolbar';
+      toolbar.setAttribute('role', 'group');
+      toolbar.setAttribute('aria-label', '划词操作');
+      toolbar.hidden = true;
+
+      const translate = toolbarButton('翻译');
+      translate.classList.add('uct-translate');
       const mark = document.createElement('span');
       mark.className = 'uct-mark';
       mark.textContent = '文';
       mark.setAttribute('aria-hidden', 'true');
-      button.append(mark, '翻译');
-      button.addEventListener('mousedown', (event) => {
-        event.preventDefault();
-      });
-      button.addEventListener('click', (event) => {
-        if (!event.isTrusted) return;
+      translate.prepend(mark);
+      translate.addEventListener('click', (event) => {
+        if (!event.isTrusted || translate.hidden || !current) return;
         const target = current;
-        if (!target) return;
-        hideButton();
-        // 译文使用保存的 Range，收起高亮以免新插入的译文也被选中。
+        hide();
+        // 使用保存的 Range，收起高亮以免新插入的译文也被选中。
         window.getSelection()?.removeAllRanges();
-        onTranslate(target);
+        hooks.onTranslate(target);
       });
-      container.append(button);
 
-      function hideButton() {
-        button.hidden = true;
-        current = null;
+      const analyze = toolbarButton('解析');
+      analyze.addEventListener('click', (event) => {
+        if (!event.isTrusted || analyze.hidden || !current) return;
+        const anchor = clickAnchor ?? current;
+        const selection = captureAnalysisSelection(current.range);
+        hideToolbar();
+        if (!selection) return;
+        analysisAnchor = anchor;
+        card.open(selection, event.detail === 0);
+      });
+      const bookmark = createBookmark(hooks.onSave, reposition);
+      toolbar.append(translate, analyze, bookmark.button);
+
+      const card = createAnalysisCard(hooks.onAnalyze, hooks.onSave, hooks.canSave, reposition);
+      container.setAttribute('translate', 'no');
+      container.append(toolbar, card.element);
+
+      function hideToolbar() {
+        toolbar.hidden = true;
+        bookmark.reset();
+        current = undefined;
+        clickAnchor = undefined;
+      }
+
+      function closeAnalysis() {
+        if (!card.element.hidden) card.close();
+        analysisAnchor = undefined;
+      }
+
+      function hide() {
+        hideToolbar();
+        closeAnalysis();
+      }
+
+      function reposition() {
+        if (current) positionOverlay(toolbar, clickAnchor ?? current);
+        if (!card.element.hidden && analysisAnchor) positionOverlay(card.element, analysisAnchor, true);
       }
 
       return {
         show(target) {
+          hide();
+          const actions = getSelectionActions(target.range, target.allowTranslation);
+          if (!actions.translate && !actions.analyze) return;
           current = target;
-          button.hidden = false;
-          positionButton(button, target);
+          translate.hidden = !actions.translate;
+          analyze.hidden = !actions.analyze;
+          bookmark.reset(actions.analyze && hooks.canSave() ? () => {
+            const draft = captureAnalysisSelection(target.range);
+            return draft?.hint ? undefined : draft;
+          } : undefined);
+          toolbar.hidden = false;
+          reposition();
         },
-        hide: hideButton,
-        isVisible: () => !button.hidden,
+        followClick(point) {
+          if (!current) return;
+          if (current.range.collapsed) {
+            hideToolbar();
+            return;
+          }
+          clickAnchor = { point };
+          reposition();
+        },
+        hide,
+        closeAnalysis,
+        selectionCleared() {
+          if (!clickAnchor) hideToolbar();
+        },
         containsTarget(event) {
-          return event.composedPath().includes(button);
+          const path = event.composedPath();
+          return path.includes(toolbar) || path.includes(card.element);
         },
+        reposition,
       };
     },
     onRemove(api) {
@@ -72,33 +141,36 @@ export async function createSelectionTranslateButton(
 
   ui.mount();
 
-  ctx.addEventListener(window, 'resize', () => ui.mounted?.hide());
-  if (window.visualViewport) {
-    ctx.addEventListener(window.visualViewport, 'resize', () => ui.mounted?.hide());
-  }
+  const reposition = () => ui.mounted?.reposition();
+  ctx.addEventListener(window, 'resize', reposition);
+  if (window.visualViewport) ctx.addEventListener(window.visualViewport, 'resize', reposition);
 
-  return (
-    ui.mounted ?? {
-      show: () => {},
-      hide: () => {},
-      isVisible: () => false,
-      containsTarget: () => false,
-    }
-  );
+  return ui.mounted ?? {
+    show() {}, followClick() {}, hide() {}, closeAnalysis() {}, selectionCleared() {}, containsTarget: () => false,
+  };
 }
 
-function positionButton(button: HTMLButtonElement, target: SelectionTarget): void {
-  const { point, range } = target;
-  let line = target.rect;
+function toolbarButton(label: string): HTMLButtonElement {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = label;
+  button.addEventListener('mousedown', (event) => event.preventDefault());
+  return button;
+}
+
+function positionOverlay(element: HTMLElement, anchor: OverlayAnchor, fitCard = false): void {
+  const { point } = anchor;
+  const selection = 'range' in anchor ? anchor : undefined;
+  let line = selection?.rect;
   let bestDistance = Infinity;
-  for (const rect of range.getClientRects()) {
-    if (!rect.width || !rect.height) continue;
-    const horizontal = Math.max(rect.left - point.x, point.x - rect.right, 0);
-    const vertical = Math.max(rect.top - point.y, point.y - rect.bottom, 0);
+  for (const candidate of selection?.range.getClientRects() ?? []) {
+    if (!candidate.width || !candidate.height) continue;
+    const horizontal = Math.max(candidate.left - point.x, point.x - candidate.right, 0);
+    const vertical = Math.max(candidate.top - point.y, point.y - candidate.bottom, 0);
     const distance = horizontal + vertical;
-    if (distance < bestDistance || (distance === bestDistance && rect.height < line.height)) {
+    if (distance < bestDistance || (distance === bestDistance && candidate.height < (line?.height ?? Infinity))) {
       bestDistance = distance;
-      line = rect;
+      line = candidate;
     }
   }
 
@@ -109,26 +181,35 @@ function positionButton(button: HTMLButtonElement, target: SelectionTarget): voi
   const height = viewport?.height ?? document.documentElement.clientHeight;
   const margin = 8;
   const gap = 7;
-  const right = leftEdge + width - button.offsetWidth - margin;
-  const bottom = topEdge + height - button.offsetHeight - margin;
-  const belowLine = Math.max(point.y, line.bottom) + gap;
-  const aboveLine = Math.min(point.y, line.top) - button.offsetHeight - gap;
-  const top = belowLine <= bottom ? belowLine : aboveLine;
-  button.style.left = `${Math.max(leftEdge + margin, Math.min(right, point.x - button.offsetWidth / 2))}px`;
-  button.style.top = `${Math.max(topEdge + margin, Math.min(bottom, top))}px`;
+  const belowLine = Math.max(point.y, line?.bottom ?? point.y) + gap;
+  const aboveLine = Math.min(point.y, line?.top ?? point.y) - gap;
+  const belowSpace = topEdge + height - margin - belowLine;
+  const aboveSpace = aboveLine - topEdge - margin;
+
+  if (fitCard) {
+    element.style.maxInlineSize = `${Math.max(0, width - 2 * margin)}px`;
+    element.style.maxBlockSize = '';
+  }
+  const placeBelow = element.offsetHeight <= belowSpace || (fitCard && belowSpace >= aboveSpace);
+  const space = placeBelow ? belowSpace : aboveSpace;
+  if (fitCard && element.offsetHeight > space && space >= 140) element.style.maxBlockSize = `${space}px`;
+
+  const right = leftEdge + width - element.offsetWidth - margin;
+  const bottom = topEdge + height - element.offsetHeight - margin;
+  const top = placeBelow ? belowLine : aboveLine - element.offsetHeight;
+  element.style.left = `${Math.max(leftEdge + margin, Math.min(right, point.x - element.offsetWidth / 2))}px`;
+  element.style.top = `${Math.max(topEdge + margin, Math.min(bottom, top))}px`;
 }
 
-const BUTTON_STYLES = `
-  .uct-translate {
+const TOOLBAR_STYLES = `
+  .uct-selection-toolbar {
     position: fixed;
     left: 0;
     top: 0;
     z-index: 2147483647;
     display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-block-size: 34px;
-    padding: 5px 10px;
+    align-items: stretch;
+    overflow: hidden;
     color: #fff;
     background: #315fd7;
     border: 1px solid #7897f2;
@@ -136,15 +217,24 @@ const BUTTON_STYLES = `
     box-shadow: 0 4px 16px rgba(31, 41, 55, 0.25);
     font: 600 13px/1.3 system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif;
     white-space: nowrap;
+  }
+  .uct-selection-toolbar button {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-block-size: 32px;
+    padding: 5px 10px;
+    color: inherit;
+    background: transparent;
+    border: 0;
+    font: inherit;
     cursor: pointer;
   }
-  .uct-translate[hidden] { display: none; }
-  .uct-translate:hover { background: #254fbe; }
-  .uct-translate:focus-visible {
-    outline: 2px solid #fff;
-    outline-offset: 2px;
-    box-shadow: 0 0 0 5px #315fd7;
-  }
+  .uct-selection-toolbar button:not([hidden]) + button { border-inline-start: 1px solid #7897f2; }
+  .uct-selection-toolbar[hidden], .uct-selection-toolbar button[hidden] { display: none; }
+  .uct-selection-toolbar button:enabled:hover { background: #254fbe; }
+  .uct-selection-toolbar button:disabled { cursor: default; background: #254fbe; }
+  .uct-selection-toolbar button:focus-visible { outline: 2px solid #fff; outline-offset: -3px; }
   .uct-mark {
     display: grid;
     place-items: center;
@@ -156,6 +246,6 @@ const BUTTON_STYLES = `
     font-size: 11px;
   }
   @media (pointer: coarse) {
-    .uct-translate { min-block-size: 42px; padding-inline: 13px; }
+    .uct-selection-toolbar button { min-block-size: 40px; padding-inline: 13px; }
   }
 `;

@@ -1,19 +1,18 @@
 import { initSelectionDetector } from '@/content/selection/detector';
 import {
-  applySelectionSourceMarks,
   captureSelectionParts,
   fillSelectionError,
   fillSelectionResult,
-  hasUntranslatedSelection,
   insertSelectionPending,
   type SelectionPart,
 } from '@/content/selection/inline';
-import { createSelectionTranslateButton } from '@/content/selection/popup';
+import { createSelectionPopup } from '@/content/selection/popup';
 import { PageTranslationController } from '@/content/page-translate/page-controller';
 import { initPageObserver } from '@/content/page-translate/observer';
 import { MAX_CHARS_PER_BATCH, MAX_ITEMS_PER_BATCH } from '@/utils/constants';
-import { getContentSettings, isContentMessage, requestTranslateBatch } from '@/utils/messaging';
-import type { ContentSettings, TabTranslationState } from '@/utils/types';
+import { getContentSettings, isContentMessage, requestSelectionAnalysis, requestTranslateBatch } from '@/utils/messaging';
+import type { ContentSettings, TabTranslationState, TranslateBatchResponse } from '@/utils/types';
+import type { WordResponse } from '@/utils/wordbook';
 
 export default defineContentScript({
   registration: 'runtime',
@@ -23,12 +22,27 @@ export default defineContentScript({
     let settings: ContentSettings | undefined;
     let settingsRevision = 0;
     const pageController = new PageTranslationController();
-    const translateButton = await createSelectionTranslateButton(ctx, ({ range }) => {
-      if (settings?.selectionEnabled && settings.consentId) {
-        const { consentId } = settings;
-        translateSelection(range, pageController, consentId, () =>
-          !settings?.selectionEnabled || settings.consentId !== consentId);
-      }
+    const popup = await createSelectionPopup(ctx, {
+      canSave: () => Boolean(settings?.allowBookmarks),
+      async onSave(draft) {
+        if (!settings?.selectionEnabled || !settings.consentId) return { ok: false, error: '本站划词已关闭。' };
+        return await browser.runtime.sendMessage({
+          type: 'WORD_SAVE', ...draft, consentId: settings.consentId,
+        }) as WordResponse;
+      },
+      onTranslate({ range }) {
+        if (settings?.selectionEnabled && settings.consentId) {
+          const { consentId } = settings;
+          translateSelection(range, pageController, consentId, () =>
+            !settings?.selectionEnabled || settings.consentId !== consentId);
+        }
+      },
+      async onAnalyze(text, context) {
+        if (!settings?.selectionEnabled || !settings.consentId) {
+          return { ok: false, error: { code: 'AUTH', message: '划词已关闭，请检查扩展设置。' } };
+        }
+        return requestSelectionAnalysis(text, settings.consentId, context);
+      },
     });
     if (ctx.isInvalid) return;
 
@@ -37,10 +51,14 @@ export default defineContentScript({
       const next = await getContentSettings().catch(() => undefined);
       if (revision !== settingsRevision || ctx.isInvalid) return;
       const consentChanged = settings?.consentId !== next?.consentId;
+      const languageChanged = settings?.targetLang !== next?.targetLang;
       settings = next ?? undefined;
-      if (settings) pageController.setViewMode(settings.page.viewMode);
-      if (consentChanged || !settings?.selectionEnabled) translateButton.hide();
-      if (pageController.isActive && (consentChanged || !settings?.page.enabled)) pageController.stop();
+      if (consentChanged || languageChanged || !settings?.selectionEnabled) popup.hide();
+      if (pageController.isActive && (consentChanged || languageChanged || !settings?.page.enabled)) pageController.stop();
+      if (settings) {
+        pageController.setViewMode(settings.page.viewMode);
+        pageController.setTargetLanguage(settings.targetLang);
+      }
     }
 
     const initialSettings = refreshSettings();
@@ -75,17 +93,21 @@ export default defineContentScript({
 
     initSelectionDetector(ctx, {
       isEnabled: () => settings?.selectionEnabled ?? false,
-      isInsidePopup: (event) => translateButton.containsTarget(event),
-      onHide: () => translateButton.hide(),
-      onShow: (target) => {
-        if (hasUntranslatedSelection(target.range)) translateButton.show(target);
-        else translateButton.hide();
-      },
+      isInsidePopup: popup.containsTarget,
+      onFollowClick: popup.followClick,
+      onOutsidePress: popup.closeAnalysis,
+      onSelectionCleared: popup.selectionCleared,
+      onHide: popup.hide,
+      onShow: popup.show,
     });
+    ctx.addEventListener(window, 'wxt:locationchange', popup.hide);
 
     initPageObserver(ctx, {
       isActive: () => pageController.isActive,
       onAddedNodes: (nodes) => pageController.handleAddedNodes(nodes),
+      hasSelections: () => pageController.hasSelections,
+      onRemovedSelection: (slot) => pageController.handleRemovedSelection(slot),
+      onTranslationCheck: () => pageController.restoreMissingTranslations(),
       onRouteSwitch: () => pageController.handleRouteSwitch(),
     });
   },
@@ -104,7 +126,7 @@ function translateSelection(
   for (const part of captureSelectionParts(range)) {
     const slot = insertSelectionPending(part);
     if (!slot) continue;
-    pageController.holdSelection(part.text);
+    pageController.holdSelection(slot, part.text);
     if (
       batch.length > 0
       && (batch.length >= MAX_ITEMS_PER_BATCH || chars + part.text.length > MAX_CHARS_PER_BATCH)
@@ -125,22 +147,62 @@ async function translateSelectionBatch(
   consentId: string,
   isCancelled: () => boolean,
 ): Promise<void> {
-  const response = await requestTranslateBatch(
-    batch.map(({ text }) => text), 'page', { source: 'selection', consentId }, isCancelled,
-  );
-  for (const [index, { slot, source, text }] of batch.entries()) {
+  const response = await requestSelectionBatch(batch, consentId, isCancelled);
+  for (const [index, { slot, source }] of batch.entries()) {
     if (!slot.isConnected) {
-      pageController.releaseSelection(text);
+      pageController.handleRemovedSelection(slot);
       continue;
     }
     const result = response.ok ? response.results[index] : null;
     if (result) {
-      fillSelectionResult(slot, result);
-      applySelectionSourceMarks(source);
-      pageController.finishSelection(text);
+      fillSelectionResult(slot, result, source);
+      pageController.finishSelection(slot);
     } else {
       fillSelectionError(slot, response.ok ? '翻译结果为空' : response.error.message);
-      pageController.releaseSelection(text);
+      pageController.releaseSelection(slot);
     }
+  }
+}
+
+async function requestSelectionBatch(
+  batch: PendingSelection[],
+  consentId: string,
+  isCancelled: () => boolean,
+): Promise<TranslateBatchResponse> {
+  const authorization = { source: 'selection' as const, consentId };
+  const [part] = batch;
+  if (batch.length !== 1 || !part || part.text.length <= MAX_CHARS_PER_BATCH) {
+    return requestTranslateBatch(batch.map(({ text }) => text), 'page', authorization, isCancelled);
+  }
+
+  // 超长单段分开请求，译完再合到原来的段落位置。
+  const translations: string[] = [];
+  const cancelled = () => isCancelled() || !part.slot.isConnected;
+  for (const text of splitLongSelection(part.text)) {
+    const response = await requestTranslateBatch([text], 'page', authorization, cancelled);
+    if (!response.ok) return response;
+    const result = response.results[0];
+    if (!result) return { ok: true, results: [null] };
+    translations.push(result);
+  }
+  return { ok: true, results: [translations.join(' ')] };
+}
+
+function* splitLongSelection(text: string): Iterable<string> {
+  let start = 0;
+  while (start < text.length) {
+    let end = Math.min(start + MAX_CHARS_PER_BATCH, text.length);
+    if (end < text.length) {
+      const chunk = text.slice(start, end);
+      const sentence = [...chunk.matchAll(/[.!?](?=\s)|[。！？]/gu)].at(-1);
+      const word = chunk.search(/\s+\S*$/u);
+      const halfway = chunk.length / 2;
+      if (sentence && sentence.index + 1 >= halfway) end = start + sentence.index + 1;
+      else if (word >= halfway) end = start + word;
+      else if (/^[\uDC00-\uDFFF]$/u.test(text[end] ?? '')) end--;
+    }
+    const chunk = text.slice(start, end).trim();
+    if (chunk) yield chunk;
+    start = end;
   }
 }

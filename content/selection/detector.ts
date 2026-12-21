@@ -2,16 +2,21 @@ import type { ContentScriptContext } from '#imports';
 import {
   SELECTION_HIDE_DEBOUNCE_MS,
   SELECTION_HIDE_SCROLL_PX,
-  SELECTION_MAX_LENGTH,
   SELECTION_MIN_LENGTH,
 } from '@/utils/constants';
 
+export interface SelectionPoint {
+  x: number;
+  y: number;
+}
+
 export interface SelectionTarget {
   rect: DOMRect;
-  /** 松开鼠标时的视口坐标，翻译按钮贴在这里 */
-  point: { x: number; y: number };
+  /** 翻译按钮在这个视口坐标附近寻找选区里的文字 */
+  point: SelectionPoint;
   /** 选区快照。点按钮时选区可能已经塌掉，靠它把译文插回页面 */
   range: Range;
+  allowTranslation: boolean;
 }
 
 export interface SelectionDetectorHooks {
@@ -19,69 +24,97 @@ export interface SelectionDetectorHooks {
   isEnabled: () => boolean;
   /** 检测到有效选区 */
   onShow: (target: SelectionTarget) => void;
-  /** 选区消失 / 点击外部 / Esc / 滚动 */
+  /** 已显示的工具条跟随页面单击 */
+  onFollowClick: (point: SelectionPoint) => void;
+  /** 页面按下鼠标时收起已打开的解析卡 */
+  onOutsidePress: () => void;
+  /** 页面选区消失时收起仍依附于选区的工具条 */
+  onSelectionCleared: () => void;
+  /** 无效选区 / Esc / 滚动 */
   onHide: () => void;
-  /** 判断事件是否发生在翻译按钮内 */
+  /** 判断事件是否发生在工具条或解析卡内 */
   isInsidePopup: (event: Event) => boolean;
 }
 
 /**
- * 选区检测：mouseup 触发（用户显式动作，不需要防抖），
- * selectionchange（防抖）负责清理路径，避免拖选过程闪烁。
+ * 鼠标选区结束或键盘全选后显示按钮，已显示的按钮可跟随单击。
  */
 export function initSelectionDetector(ctx: ContentScriptContext, hooks: SelectionDetectorHooks): void {
   let lastScrollY = window.scrollY;
   let hideDebounceTimer: number | undefined;
-  let pointerOnButton = false;
+  let pressPoint: SelectionPoint | undefined;
 
-  const findSelection = (point: { x: number; y: number }): SelectionTarget | null => {
+  const findSelection = (point: SelectionPoint): SelectionTarget | null => {
     const selection = window.getSelection();
     if (!selection || selection.isCollapsed || selection.rangeCount === 0) return null;
     if (isInEditable(selection.anchorNode)) return null;
-    const text = selection.toString();
-    if (!qualifies(text)) return null;
+    const text = selection.toString().trim();
+    if (!/\p{L}/u.test(text)) return null;
     const range = selection.getRangeAt(0).cloneRange();
     const rect = range.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0) return null;
-    return { rect, range, point };
+    return { rect, range, point, allowTranslation: text.length >= SELECTION_MIN_LENGTH };
   };
 
-  // 触发路径
-  ctx.addEventListener(document, 'mouseup', (event) => {
-    if (pointerOnButton) {
-      window.setTimeout(() => {
-        pointerOnButton = false;
-      }, 0);
-      return;
-    }
+  const showSelection = (point: SelectionPoint) => {
     if (!hooks.isEnabled()) return;
-    const mouse = event as MouseEvent;
-    const found = findSelection({ x: mouse.clientX, y: mouse.clientY });
+    const found = findSelection(point);
     if (found) hooks.onShow(found);
-  });
+    else hooks.onHide();
+  };
 
-  // 点击浮层外关闭（mousedown 先于 mouseup，避免"点击别处后浮层残留"）
   ctx.addEventListener(document, 'mousedown', (event) => {
-    if (hooks.isInsidePopup(event)) {
-      pointerOnButton = true;
+    const mouse = event as MouseEvent;
+    if (!mouse.isTrusted || hooks.isInsidePopup(event)) return;
+    if (mouse.button !== 0 || isInEditable(event.composedPath()[0] as Node)) {
+      hooks.onHide();
       return;
     }
-    pointerOnButton = false;
-    hooks.onHide();
+    pressPoint = { x: mouse.clientX, y: mouse.clientY };
+    hooks.onOutsidePress();
+  }, { capture: true });
+
+  ctx.addEventListener(document, 'mouseup', (event) => {
+    const mouse = event as MouseEvent;
+    if (!mouse.isTrusted || mouse.button !== 0) return;
+    const start = pressPoint;
+    pressPoint = undefined;
+    if (!start || hooks.isInsidePopup(event) || !hooks.isEnabled()) return;
+    const point = { x: mouse.clientX, y: mouse.clientY };
+    const isSingleClick = !mouse.shiftKey && mouse.detail === 1 && Math.hypot(point.x - start.x, point.y - start.y) <= 4;
+    if (isSingleClick) hooks.onFollowClick(point);
+    else showSelection(point);
+  }, { capture: true });
+  ctx.addEventListener(document, 'dblclick', (event) => {
+    const mouse = event as MouseEvent;
+    if (mouse.isTrusted && !hooks.isInsidePopup(event)) showSelection({ x: mouse.clientX, y: mouse.clientY });
+  });
+  ctx.addEventListener(document, 'keyup', (event) => {
+    const key = event as KeyboardEvent;
+    if (key.key.toLowerCase() !== 'a' || (!key.metaKey && !key.ctrlKey) || key.shiftKey || key.altKey) return;
+    if (key.defaultPrevented || hooks.isInsidePopup(event) || isInEditable(document.activeElement)) return;
+    const viewport = window.visualViewport;
+    showSelection({
+      x: (viewport?.offsetLeft ?? 0) + (viewport?.width ?? window.innerWidth) / 2,
+      y: (viewport?.offsetTop ?? 0) + (viewport?.height ?? window.innerHeight) / 2,
+    });
   });
 
-  // 清理路径：选区塌陷（150ms 防抖）
   ctx.addEventListener(document, 'selectionchange', () => {
     window.clearTimeout(hideDebounceTimer);
     hideDebounceTimer = window.setTimeout(() => {
-      if (pointerOnButton) return;
       const selection = window.getSelection();
-      if (!selection || selection.isCollapsed) hooks.onHide();
+      // 单击可能在松手前就清除了原生选区，等 mouseup 决定按钮位置。
+      if (!pressPoint && (!selection || selection.isCollapsed)) hooks.onSelectionCleared();
     }, SELECTION_HIDE_DEBOUNCE_MS);
+  });
+  ctx.addEventListener(window, 'blur', () => {
+    pressPoint = undefined;
   });
 
   // 滚动超过阈值隐藏（fixed 浮层不随选区移动）；capture 覆盖页面内滚动容器
-  ctx.addEventListener(window, 'scroll', () => {
+  ctx.addEventListener(window, 'scroll', (event) => {
+    if (hooks.isInsidePopup(event)) return;
     const delta = Math.abs(window.scrollY - lastScrollY);
     lastScrollY = window.scrollY;
     if (delta > SELECTION_HIDE_SCROLL_PX) hooks.onHide();
@@ -91,14 +124,6 @@ export function initSelectionDetector(ctx: ContentScriptContext, hooks: Selectio
   ctx.addEventListener(window, 'keydown', (event) => {
     if ((event as KeyboardEvent).key === 'Escape') hooks.onHide();
   });
-}
-
-/** 选区是否值得翻译：长度达标且含至少一个字母 */
-function qualifies(text: string): boolean {
-  const trimmed = text.trim();
-  if (trimmed.length < SELECTION_MIN_LENGTH) return false;
-  if (trimmed.length > SELECTION_MAX_LENGTH) return false;
-  return /[\p{L}]/u.test(trimmed);
 }
 
 /** 选区起点在输入框 / 可编辑区域内时不触发（用户正在编辑自己的文字） */
