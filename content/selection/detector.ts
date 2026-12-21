@@ -81,7 +81,7 @@ export function initSelectionDetector(ctx: ContentScriptContext, hooks: Selectio
     pressPoint = undefined;
     if (!start || hooks.isInsidePopup(event) || !hooks.isEnabled()) return;
     const point = { x: mouse.clientX, y: mouse.clientY };
-    const isSingleClick = mouse.detail === 1 && Math.hypot(point.x - start.x, point.y - start.y) <= 4;
+    const isSingleClick = !mouse.shiftKey && mouse.detail === 1 && Math.hypot(point.x - start.x, point.y - start.y) <= 4;
     if (isSingleClick) hooks.onFollowClick(point);
     else showSelection(point);
   }, { capture: true });
